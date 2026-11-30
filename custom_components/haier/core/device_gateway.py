@@ -32,10 +32,11 @@ def random_str(length: int = 32) -> str:
 
 class HaierDeviceGateway:
 
-    def __init__(self, hass: HomeAssistant, client: HaierClient, token: str):
+    def __init__(self, hass: HomeAssistant, client: HaierClient, token: str, client_id: str):
         self._hass = hass
         self._client = client
         self._token = token
+        self._client_id = client_id or random_str(32)
         self._session = async_get_clientsession(hass)
 
     async def connect(self, target_devices: List[HaierDevice]):
@@ -58,11 +59,11 @@ class HaierDeviceGateway:
         server = await self._client.get_device_gateway()
         _LOGGER.debug('device gateway: {}'.format(server))
 
-        agClientId = self._token
+        agClientId = self._client_id
         cancels = []
         try:
-            url = '{}/userag?token={}&agClientId={}'.format(server, self._token, agClientId)
-            async with self._session.ws_connect(url) as ws:
+            params = {'token': self._token, 'agClientId': agClientId}
+            async with self._session.ws_connect(f'{server}/userag', params=params) as ws:
                 _LOGGER.debug('device gateway connected')
                 self._set_connected(True)
 
