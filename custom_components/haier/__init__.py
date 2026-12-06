@@ -14,9 +14,12 @@ from .core.config import (
     AccountConfig,
     DeviceFilterConfig,
     EntityFilterConfig,
+    LocalControlConfig,
     PreferencesConfig,
 )
 from .core.device_gateway import HaierDeviceGateway
+from .core.event import EVENT_DEVICE_CONTROL, listen_event
+from .core.local_gateway import HaierLocalGateway
 from .core.migration import CONFIG_ENTRY_MIGRATOR
 from .services import async_setup_services, async_unload_services
 
@@ -39,6 +42,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         'cancel_token_updater': None,
         'gateway_task': None,
         'gateway_connected': False,
+        'local_gateway': None,
+        'local_gateway_task': None,
+        'cancel_control_listener': None,
     })
 
     # 定时更新token
@@ -62,6 +68,35 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
 
     # 实体完成注册后再启动网关，避免初始快照事件无人监听。
     gateway = HaierDeviceGateway(hass, client, account_cfg.token, account_cfg.client_id)
+    local_cfg = LocalControlConfig(hass, entry)
+    local_gateway = None
+    if local_cfg.enabled:
+        active_devices = [
+            device for device in devices
+            if not DeviceFilterConfig.is_skip(hass, entry, device.id)
+        ]
+        local_gateway = HaierLocalGateway(
+            hass,
+            lambda: AccountConfig(hass, entry).token,
+            local_cfg.hosts,
+        )
+        hass.data[DOMAIN]['local_gateway'] = local_gateway
+        hass.data[DOMAIN]['local_gateway_task'] = hass.async_create_background_task(
+            local_gateway.async_start(active_devices),
+            'haier-local-gateway'
+        )
+
+    async def _handle_device_control(event):
+        device_id = event.data['deviceId']
+        attributes = event.data['attributes']
+        if local_gateway is not None:
+            if await local_gateway.async_try_send_command(device_id, attributes):
+                return
+        await gateway.async_send_command(device_id, attributes)
+
+    hass.data[DOMAIN]['cancel_control_listener'] = listen_event(
+        hass, EVENT_DEVICE_CONTROL, _handle_device_control
+    )
     hass.data[DOMAIN]['gateway_task'] = hass.async_create_background_task(
         gateway.connect(devices),
         'haier-gateway'
@@ -192,6 +227,17 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
     if hass.data[DOMAIN]['cancel_token_updater']:
         hass.data[DOMAIN]['cancel_token_updater']()
         _LOGGER.info('token updater stopped')
+
+    # 停止统一控制分发监听
+    if hass.data[DOMAIN].get('cancel_control_listener'):
+        hass.data[DOMAIN]['cancel_control_listener']()
+
+    # 停止局域网本地会话
+    if hass.data[DOMAIN].get('local_gateway_task'):
+        hass.data[DOMAIN]['local_gateway_task'].cancel()
+    if hass.data[DOMAIN].get('local_gateway'):
+        await hass.data[DOMAIN]['local_gateway'].async_stop()
+        _LOGGER.info('local gateway stopped')
 
     # 断开网关
     if hass.data[DOMAIN]['gateway_task']:

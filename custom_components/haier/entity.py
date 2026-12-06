@@ -60,8 +60,14 @@ class HaierAbstractEntity(Entity, ABC):
         pass
 
     async def async_added_to_hass(self) -> None:
+        def _is_local_connected() -> bool:
+            local_gw = self.hass.data.get(DOMAIN, {}).get('local_gateway')
+            return bool(local_gw is not None and local_gw.is_device_connected(self._device.id))
+
         # 监听网关状态
         def gateway_disconnected_callback(event):
+            if _is_local_connected():
+                return
             self._attr_available = False
             self.schedule_update_ha_state()
 
@@ -96,6 +102,9 @@ class HaierAbstractEntity(Entity, ABC):
             # 配置为忽略设备在线/离线状态时，可用性完全由数据和网关连接驱动，
             # 不再随设备上线/离线变化，从而在设备离线时保留最后一次的状态
             if self.hass.data[DOMAIN]['ignore_device_offline']:
+                return
+
+            if not event.data['online'] and _is_local_connected():
                 return
 
             self._attr_available = event.data['online']

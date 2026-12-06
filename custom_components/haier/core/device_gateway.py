@@ -15,9 +15,9 @@ from homeassistant.helpers.event import async_track_time_interval
 from ..const import DOMAIN
 from .client import HaierClient
 from .device import HaierDevice
-from .event import EVENT_DEVICE_CONTROL, EVENT_DEVICE_DATA_CHANGED, EVENT_GATEWAY_DISCONNECTED, \
+from .event import EVENT_DEVICE_DATA_CHANGED, EVENT_GATEWAY_DISCONNECTED, \
     EVENT_DEVICE_ONLINE_CHANGED
-from .event import listen_event, fire_event
+from .event import fire_event
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -38,6 +38,8 @@ class HaierDeviceGateway:
         self._token = token
         self._client_id = client_id or random_str(32)
         self._session = async_get_clientsession(hass)
+        self._ws = None
+        self._ag_client_id = self._client_id
 
     async def connect(self, target_devices: List[HaierDevice]):
         """
@@ -65,6 +67,7 @@ class HaierDeviceGateway:
             params = {'token': self._token, 'agClientId': agClientId}
             async with self._session.ws_connect(f'{server}/userag', params=params) as ws:
                 _LOGGER.debug('device gateway connected')
+                self._ws = ws
                 self._set_connected(True)
 
                 # 订阅设备状态
@@ -86,12 +89,6 @@ class HaierDeviceGateway:
                         await self._start_force_refresh_property_tracker(ws, agClientId, force_refresh_devices)
                     )
 
-                # 监听事件总线来的控制命令
-                async def control_callback(e):
-                    await self._send_command(ws, agClientId, e.data['deviceId'], e.data['attributes'])
-
-                cancels.append(listen_event(self._hass, EVENT_DEVICE_CONTROL, control_callback))
-
                 # 网关只会在设备数据有变更的时候才会下发数据，所以刚连上网关时需要手动拉取一下数据
                 await self._init_devices(target_devices)
 
@@ -105,6 +102,7 @@ class HaierDeviceGateway:
                     else:
                         _LOGGER.warning("收到未知类型的消息: {}".format(msg.type))
         finally:
+            self._ws = None
             self._set_connected(False)
             fire_event(self._hass, EVENT_GATEWAY_DISCONNECTED, {})
             for cancel in cancels:
@@ -265,6 +263,14 @@ class HaierDeviceGateway:
             'deviceId': deviceId,
             'attributes': attributes
         })
+
+    async def async_send_command(self, device_id: str, attributes: dict) -> bool:
+        """通过云端 WebSocket 网关下发控制指令，未连接时返回 False。"""
+        ws = self._ws
+        if ws is None or ws.closed:
+            return False
+        await self._send_command(ws, self._ag_client_id, device_id, attributes)
+        return True
 
     @staticmethod
     async def _send_command(ws, agClientId, deviceId: str, attributes: dict):

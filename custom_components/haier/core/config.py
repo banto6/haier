@@ -81,6 +81,35 @@ class PreferencesConfig:
         )
 
 
+class LocalControlConfig:
+    """局域网本地控制配置（实验性，默认关闭）。"""
+
+    enabled: bool = False
+
+    hosts: List[str]
+
+    def __init__(self, hass: HomeAssistant, config: ConfigEntry):
+        self._hass = hass
+        self._config = config
+
+        cfg = config.data.get('local_control', {})
+        self.enabled = bool(cfg.get('enabled', False))
+        raw_hosts = cfg.get('hosts', [])
+        self.hosts = [str(h).strip() for h in raw_hosts if str(h).strip()] if isinstance(raw_hosts, list) else []
+
+    def save(self):
+        self._hass.config_entries.async_update_entry(
+            self._config,
+            data={
+                **self._config.data,
+                'local_control': {
+                    'enabled': bool(self.enabled),
+                    'hosts': list(self.hosts),
+                }
+            }
+        )
+
+
 class DeviceFilterConfig:
     """
     设备筛选配置
