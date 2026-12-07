@@ -56,7 +56,7 @@ data:
   3. **本地长连接**：通过 `TCP 56800` 建立 **uSS v2** 长连接（`0xEA60` 握手、`MD5(localKey)` AES-128-CBC 加解密、`EPP 0xFFFF` 状态推拉与 `5Dxx` 控制指令、12 秒 `4D01` + `0xEA64` 心跳保活）。
 - **已内置编解码机型与扩展**：
   - 首批内置并实机验证：`LHPA200-1.0HU1`（海尔空气能热水器，产品码 `GK0GXP009`）。
-  - 编解码注册表位于 `custom_components/haier/core/local_codec.py`（`LocalDeviceCodec` / `register_local_codec`），便于后续按机型逐步补充更多设备的 EPP 位域映射。
+  - 编解码注册表位于 `custom_components/haier/core/local/codec.py`（`LocalDeviceCodec` / `register_local_codec`），便于后续按机型逐步补充更多设备的 EPP 位域映射。
 - **自动云端回退**：未命中本地编解码的机型、局域网断线、或单次控制包含未在本地实现的属性（例如预约定时等）时，集成会自动回退至原有云端 WebSocket 网关下发。
 
 ### 参考与致谢

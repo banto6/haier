@@ -26,13 +26,24 @@ def async_setup_services(hass: HomeAssistant) -> None:
     async def handle_send_raw_command(call: ServiceCall) -> None:
         domain_data = hass.data.get(DOMAIN, {})
         device_id = call.data[ATTR_DEVICE_ID]
+        attrs = call.data[ATTR_ATTRS]
+        if not isinstance(attrs, dict):
+            raise HomeAssistantError('attrs 必须为字典对象')
+
+        dispatcher = domain_data.get('async_send_command')
+        if callable(dispatcher):
+            ok = await dispatcher(device_id, attrs)
+            if not ok:
+                raise HomeAssistantError('集成未加载或设备网关未连接，指令无法下发')
+            return
+
         local_gw = domain_data.get('local_gateway')
         local_ok = bool(local_gw is not None and local_gw.is_device_connected(device_id))
         if not domain_data.get('gateway_connected') and not local_ok:
             raise HomeAssistantError('集成未加载或设备网关未连接，指令无法下发')
         fire_event(hass, EVENT_DEVICE_CONTROL, {
             'deviceId': device_id,
-            'attributes': call.data[ATTR_ATTRS],
+            'attributes': attrs,
         })
 
     hass.services.async_register(

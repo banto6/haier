@@ -61,16 +61,20 @@ _HOSTNAME_RE = re.compile(
 
 
 def _parse_local_hosts(raw: str) -> list[str]:
-    tokens = [tok.strip() for tok in re.split(r"[\s,;]+", str(raw or "").strip()) if tok.strip()]
+    tokens = [tok.strip() for tok in re.split(r"[\s,;，；、]+", str(raw or "").strip()) if tok.strip()]
     seen: list[str] = []
-    for host in tokens:
+    for token in tokens:
         try:
-            ipaddress.ip_address(host)
+            normalized = str(ipaddress.IPv4Address(token))
         except ValueError:
-            if not _HOSTNAME_RE.match(host):
-                raise ValueError(f"invalid host: {host}")
-        if host not in seen:
-            seen.append(host)
+            if not _HOSTNAME_RE.match(token):
+                raise ValueError(f"invalid host: {token}")
+            last_label = token.rstrip(".").rsplit(".", 1)[-1]
+            if last_label.isdigit():
+                raise ValueError(f"invalid host: {token}")
+            normalized = token.lower()
+        if normalized not in seen:
+            seen.append(normalized)
     return seen
 
 
@@ -472,8 +476,6 @@ class OptionsFlowHandler(LoginFlowMixin, config_entries.OptionsFlow):
                 cfg.hosts = hosts
                 cfg.save()
 
-                await self.hass.config_entries.async_reload(self.config_entry.entry_id)
-
                 return self.async_create_entry(title='', data={})
 
         default_hosts = user_input.get('hosts', '') if user_input is not None else ', '.join(cfg.hosts)
@@ -485,7 +487,7 @@ class OptionsFlowHandler(LoginFlowMixin, config_entries.OptionsFlow):
             data_schema=vol.Schema(
                 {
                     vol.Required('enabled', default=default_enabled): bool,
-                    vol.Optional('hosts', default=default_hosts): str,
+                    vol.Optional('hosts', description={'suggested_value': default_hosts}): str,
                 }
             ),
             errors=errors,

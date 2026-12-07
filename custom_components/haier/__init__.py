@@ -1,9 +1,12 @@
+import asyncio
+import contextlib
 import logging
 import time
 from datetime import timedelta
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import Event, HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers.device_registry import DeviceEntry
 from homeassistant.helpers.event import async_track_time_interval
@@ -19,7 +22,7 @@ from .core.config import (
 )
 from .core.device_gateway import HaierDeviceGateway
 from .core.event import EVENT_DEVICE_CONTROL, listen_event
-from .core.local_gateway import HaierLocalGateway
+from .core.local.gateway import HaierLocalGateway
 from .core.migration import CONFIG_ENTRY_MIGRATOR
 from .services import async_setup_services, async_unload_services
 
@@ -42,9 +45,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         'cancel_token_updater': None,
         'gateway_task': None,
         'gateway_connected': False,
+        'cloud_device_online': {},
         'local_gateway': None,
         'local_gateway_task': None,
         'cancel_control_listener': None,
+        'async_send_command': None,
     })
 
     # 定时更新token
@@ -86,14 +91,43 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             'haier-local-gateway'
         )
 
-    async def _handle_device_control(event):
-        device_id = event.data['deviceId']
-        attributes = event.data['attributes']
-        if local_gateway is not None:
-            if await local_gateway.async_try_send_command(device_id, attributes):
-                return
-        await gateway.async_send_command(device_id, attributes)
+        async def _async_stop_local(_event: Event) -> None:
+            await local_gateway.async_stop()
 
+        entry.async_on_unload(
+            hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _async_stop_local)
+        )
+
+    async def _async_dispatch_command(device_id: str, attributes: dict) -> bool:
+        remaining = attributes
+        if local_gateway is not None:
+            try:
+                remaining = await local_gateway.async_send_command_partial(device_id, attributes)
+            except Exception as err:
+                _LOGGER.warning(
+                    'Local control error for %s (%s); falling back to cloud',
+                    device_id,
+                    err,
+                )
+                remaining = attributes
+        if not remaining:
+            return True
+        try:
+            sent = await gateway.async_send_command(device_id, remaining)
+        except Exception as err:
+            _LOGGER.warning('Cloud control error for %s (%s)', device_id, err)
+            return False
+        if not sent:
+            _LOGGER.warning(
+                'Dropped control command for %s: both local and cloud gateways disconnected',
+                device_id,
+            )
+        return sent
+
+    async def _handle_device_control(event):
+        await _async_dispatch_command(event.data['deviceId'], event.data['attributes'])
+
+    hass.data[DOMAIN]['async_send_command'] = _async_dispatch_command
     hass.data[DOMAIN]['cancel_control_listener'] = listen_event(
         hass, EVENT_DEVICE_CONTROL, _handle_device_control
     )
@@ -232,16 +266,22 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
     if hass.data[DOMAIN].get('cancel_control_listener'):
         hass.data[DOMAIN]['cancel_control_listener']()
 
-    # 停止局域网本地会话
-    if hass.data[DOMAIN].get('local_gateway_task'):
-        hass.data[DOMAIN]['local_gateway_task'].cancel()
+    # 停止局域网本地会话（先等待启动任务取消完成，再关闭活跃 TCP 会话）
+    local_task = hass.data[DOMAIN].get('local_gateway_task')
+    if local_task is not None:
+        local_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+            await asyncio.wait_for(local_task, timeout=5.0)
     if hass.data[DOMAIN].get('local_gateway'):
         await hass.data[DOMAIN]['local_gateway'].async_stop()
         _LOGGER.info('local gateway stopped')
 
-    # 断开网关
-    if hass.data[DOMAIN]['gateway_task']:
-        hass.data[DOMAIN]['gateway_task'].cancel()
+    # 断开网关并等待清理完成，避免重载时旧任务覆盖新条目的连接状态
+    gateway_task = hass.data[DOMAIN].get('gateway_task')
+    if gateway_task is not None:
+        gateway_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+            await asyncio.wait_for(gateway_task, timeout=5.0)
         _LOGGER.info('gateway task cancelled')
 
     async_unload_services(hass)

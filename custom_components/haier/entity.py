@@ -1,6 +1,7 @@
 import logging
 from abc import ABC, abstractmethod
 
+from homeassistant.core import callback
 from homeassistant.helpers.entity import DeviceInfo, Entity
 from homeassistant.util import slugify
 
@@ -60,54 +61,78 @@ class HaierAbstractEntity(Entity, ABC):
         pass
 
     async def async_added_to_hass(self) -> None:
+        @callback
         def _is_local_connected() -> bool:
             local_gw = self.hass.data.get(DOMAIN, {}).get('local_gateway')
             return bool(local_gw is not None and local_gw.is_device_connected(self._device.id))
 
         # 监听网关状态
+        @callback
         def gateway_disconnected_callback(event):
             if _is_local_connected():
                 return
             self._attr_available = False
-            self.schedule_update_ha_state()
+            self.async_write_ha_state()
 
         self.async_on_remove(listen_event(self.hass, EVENT_GATEWAY_DISCONNECTED, gateway_disconnected_callback))
 
         # 监听数据变化事件
+        @callback
         def data_callback(event):
             if event.data['deviceId'] != self._device.id:
                 return
 
+            incoming = dict(event.data['attributes'])
+            source = event.data.get('source')
+            local_gw = self.hass.data.get(DOMAIN, {}).get('local_gateway')
+            if (
+                source == 'cloud'
+                and local_gw is not None
+                and local_gw.is_device_connected(self._device.id)
+            ):
+                live_keys = local_gw.get_live_attributes(self._device.id)
+                incoming = {k: v for k, v in incoming.items() if k not in live_keys}
+                if not incoming:
+                    return
+
+            self._attributes_data.update(incoming)
+            if source == 'local' and not self._attribute.ext.get('customize'):
+                data_key = self._attribute.ext.get('data_key', self._attribute.key)
+                if data_key not in incoming:
+                    return
+
+            prev_available = self._attr_available
             self._attr_available = True
-            self._attributes_data = event.data['attributes']
             try:
                 self._update_value()
             except KeyError as e:
                 # 云端下发的快照并不总是包含该设备的全部属性，缺少本实体所需的
-                # 属性时保留上一次的值，等待下一次包含该属性的推送。
+                # 属性时保留上一次的值与可用状态，等待下一次包含该属性的推送。
+                self._attr_available = prev_available
                 _LOGGER.debug(
                     'entity [%s] attribute %s missing in this snapshot, keep previous value',
                     self._attr_unique_id, e
                 )
                 return
-            self.schedule_update_ha_state()
+            self.async_write_ha_state()
 
         self.async_on_remove(listen_event(self.hass, EVENT_DEVICE_DATA_CHANGED, data_callback))
 
         # 监听设备在线状态
+        @callback
         def device_online_callback(event):
             if event.data['deviceId'] != self._device.id:
                 return
 
             # 配置为忽略设备在线/离线状态时，可用性完全由数据和网关连接驱动，
             # 不再随设备上线/离线变化，从而在设备离线时保留最后一次的状态
-            if self.hass.data[DOMAIN]['ignore_device_offline']:
+            if self.hass.data.get(DOMAIN, {}).get('ignore_device_offline', False):
                 return
 
             if not event.data['online'] and _is_local_connected():
                 return
 
             self._attr_available = event.data['online']
-            self.schedule_update_ha_state()
+            self.async_write_ha_state()
 
         self.async_on_remove(listen_event(self.hass, EVENT_DEVICE_ONLINE_CHANGED, device_online_callback))

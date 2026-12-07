@@ -103,6 +103,8 @@ class HaierDeviceGateway:
                         _LOGGER.warning("收到未知类型的消息: {}".format(msg.type))
         finally:
             self._ws = None
+            if DOMAIN in self._hass.data:
+                self._hass.data[DOMAIN].get('cloud_device_online', {}).clear()
             self._set_connected(False)
             fire_event(self._hass, EVENT_GATEWAY_DISCONNECTED, {})
             for cancel in cancels:
@@ -149,9 +151,12 @@ class HaierDeviceGateway:
 
     async def _init_devices(self, target_devices: List[HaierDevice]):
         device_online_statues = await self._client.get_devices_online_status()
+        cloud_online = self._hass.data.get(DOMAIN, {}).setdefault('cloud_device_online', {})
 
         for device in target_devices:
-            if device_online_statues.get(device.id) is False:
+            is_online = device_online_statues.get(device.id) is not False
+            cloud_online[device.id] = is_online
+            if not is_online:
                 fire_event(self._hass, EVENT_DEVICE_ONLINE_CHANGED, {
                     'deviceId': device.id,
                     'online': False
@@ -167,7 +172,8 @@ class HaierDeviceGateway:
             snapshot_data = await self._client.get_device_snapshot_data(device.id)
             fire_event(self._hass, EVENT_DEVICE_DATA_CHANGED, {
                 'deviceId': device.id,
-                'attributes': snapshot_data
+                'attributes': snapshot_data,
+                'source': 'cloud',
             })
 
         async def _fetch_snapshot_safely(device):
@@ -205,8 +211,10 @@ class HaierDeviceGateway:
 
         # 设备在线/离线监听
         if msg['content']['businType'] in ('DevOfflineNotify', 'DevOnlineNotify'):
+            cloud_online = self._hass.data.get(DOMAIN, {}).setdefault('cloud_device_online', {})
             for device_id in data['devs']:
                 online = msg['content']['businType'] == 'DevOnlineNotify'
+                cloud_online[device_id] = online
                 fire_event(self._hass, EVENT_DEVICE_ONLINE_CHANGED, {
                     'deviceId': device_id,
                     'online': online
@@ -261,7 +269,8 @@ class HaierDeviceGateway:
 
         fire_event(self._hass, EVENT_DEVICE_DATA_CHANGED, {
             'deviceId': deviceId,
-            'attributes': attributes
+            'attributes': attributes,
+            'source': 'cloud',
         })
 
     async def async_send_command(self, device_id: str, attributes: dict) -> bool:

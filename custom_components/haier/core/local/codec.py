@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import math
 import struct
 from typing import Any
 
-from .local_uss import (
+from .protocol import (
     EPP_CMD_GET_ALL,
     EPP_FRAME_TYPE_CTRL,
     EPP_FRAME_TYPE_REFUSED,
@@ -35,7 +36,7 @@ def _parse_bool(value: Any) -> bool:
             return True
         if norm in ("false", "0", "off"):
             return False
-    if isinstance(value, (int, float)) and value in (0, 1):
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value in (0, 1):
         return bool(value)
     raise HaierLocalProtocolError(f"invalid boolean attribute value: {value!r}")
 
@@ -51,6 +52,7 @@ class LocalDeviceCodec(ABC):
         product_name: str | None,
         product_code: str | None = None,
         device_type: str | None = None,
+        wifi_type: str | None = None,
     ) -> bool:
         """Return whether this codec handles the given Haier device."""
 
@@ -75,6 +77,7 @@ class Lhpa200LocalCodec(LocalDeviceCodec):
         product_name: str | None,
         product_code: str | None = None,
         device_type: str | None = None,
+        wifi_type: str | None = None,
     ) -> bool:
         if product_name and product_name.strip().lower() in self._PRODUCT_NAMES:
             return True
@@ -130,21 +133,27 @@ class Lhpa200LocalCodec(LocalDeviceCodec):
                 temp_f = float(value)
             except (TypeError, ValueError) as err:
                 raise HaierLocalProtocolError(f"invalid targetTemperature value: {value!r}") from err
+            if not math.isfinite(temp_f):
+                raise HaierLocalProtocolError(f"non-finite targetTemperature value: {value!r}")
             temp = max(35, min(75, int(round(temp_f))))
             return build_epp_frame(EPP_FRAME_TYPE_CTRL, b"\x5d\x01", struct.pack(">H", temp - 30))
 
         if attr_name == "runningMode":
+            if isinstance(value, bool):
+                raise HaierLocalProtocolError(f"unsupported runningMode: {value!r}")
             if isinstance(value, str) and value.strip().lower() in MODE_NAME_TO_EPP:
                 code = MODE_NAME_TO_EPP[value.strip().lower()]
-            elif not isinstance(value, bool) and isinstance(value, (int, float)):
-                code = max(0, min(14, int(value) - 1))
-            elif isinstance(value, str):
-                try:
-                    code = max(0, min(14, int(value.strip()) - 1))
-                except ValueError as err:
-                    raise HaierLocalProtocolError(f"unsupported runningMode: {value!r}") from err
             else:
-                raise HaierLocalProtocolError(f"unsupported runningMode: {value!r}")
+                try:
+                    num_f = float(value) if not isinstance(value, str) else float(value.strip())
+                except (TypeError, ValueError) as err:
+                    raise HaierLocalProtocolError(f"unsupported runningMode: {value!r}") from err
+                if not math.isfinite(num_f) or not num_f.is_integer():
+                    raise HaierLocalProtocolError(f"unsupported runningMode: {value!r}")
+                mode_idx = int(num_f)
+                if not (1 <= mode_idx <= 15):
+                    raise HaierLocalProtocolError(f"runningMode out of range (1..15): {value!r}")
+                code = mode_idx - 1
             return build_epp_frame(EPP_FRAME_TYPE_CTRL, b"\x5d\x04", struct.pack(">H", code))
 
         if attr_name == "dualHeaterMode":
@@ -175,9 +184,10 @@ def find_local_codec(
     product_name: str | None,
     product_code: str | None = None,
     device_type: str | None = None,
+    wifi_type: str | None = None,
 ) -> LocalDeviceCodec | None:
     """Return the first registered codec matching the Haier appliance, or ``None``."""
     for codec in LOCAL_CODECS:
-        if codec.matches(product_name, product_code, device_type):
+        if codec.matches(product_name, product_code, device_type, wifi_type):
             return codec
     return None

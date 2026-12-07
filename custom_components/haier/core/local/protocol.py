@@ -1,0 +1,354 @@
+"""Haier uSS v2 framing, AES-128-CBC/MD5 biz crypto, and EPP 0xFFFF frame codec."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import secrets
+import struct
+
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+USS_PORT = 56800
+
+INFO_HELLO = 0
+INFO_HELLO_RESP = 1
+INFO_HELLO_DONE = 2
+INFO_HELLO_DONE_RESP = 3
+INFO_HEARTBEAT = 4
+INFO_HEARTBEAT_RESP = 5
+INFO_BIZ = 0x64
+
+USS_CODE_BASE = 0xEA60
+TYPE_BYTE_V2 = 0x01
+FLAG_BIZ_ENCRYPTED = 1
+
+EPP_HEAD = b"\xff\xff"
+EPP_FRAME_TYPE_CTRL = 0x01
+EPP_FRAME_TYPE_RESP = 0x02
+EPP_FRAME_TYPE_REFUSED = 0x03
+EPP_FRAME_TYPE_REPORT = 0x06
+EPP_CMD_GET_ALL = b"\x4d\x01"
+EPP_RPT_STATUS = b"\x6d\x01"
+EPP_RPT_ALARM = b"\x0f\x5a"
+
+CAE_OP_REQUEST = 0x2714
+CAE_OP_REPORT = 0x2715
+
+MAX_USS_BUF = 65544
+
+_ZERO_IV = b"\x00" * 16
+_HDR_FMT = ">IHBBIHH"
+_HDR_LEN = struct.calcsize(_HDR_FMT)
+_EPP_ESCAPE = b"\xff\x55"
+_MAX_BIZ_DATA_LEN = 0xE000
+
+
+class HaierLocalProtocolError(Exception):
+    """Malformed frame, invalid crypto/MAC, or unexpected uSS reply."""
+
+
+class IncompleteUssFrameError(HaierLocalProtocolError):
+    """Receive buffer does not yet hold a complete uSS frame."""
+
+
+class LocalKeyAuthError(HaierLocalProtocolError):
+    """LocalKey authentication, decryption, or integrity check failed."""
+
+
+class LocalKeyRotatedError(LocalKeyAuthError):
+    """Appliance reported a different localKey version than the held key."""
+
+    def __init__(self, device_version: int, held_version: int) -> None:
+        super().__init__(
+            f"haier localKey rotated on device (device v{device_version} != held v{held_version})"
+        )
+        self.device_version = device_version
+        self.held_version = held_version
+
+
+@dataclass(frozen=True, slots=True)
+class UssMessage:
+    """Decoded Haier uSS transport message."""
+
+    info_type: int
+    info_code: int
+    type_byte: int
+    flag: int
+    sn: int
+    session: int
+    payload: bytes
+
+
+def normalize_device_id_str(device_id: str) -> str:
+    """Normalize device ID / MAC into uppercase hex without separators."""
+    return device_id.replace(":", "").replace("-", "").strip().upper()
+
+
+def normalize_device_id(device_id: str) -> bytes:
+    """Encode normalized device ID into a 32-byte null-padded ASCII field."""
+    clean = normalize_device_id_str(device_id)
+    if not clean:
+        raise HaierLocalProtocolError("haier uSS requires device_id/mac")
+    try:
+        raw = clean.encode("ascii")
+    except UnicodeEncodeError as err:
+        raise HaierLocalProtocolError("device_id must be ASCII") from err
+    if len(raw) > 32:
+        raise HaierLocalProtocolError("device_id exceeds 32 bytes")
+    return raw.ljust(32, b"\x00")
+
+
+def encode_uss(
+    info_type: int,
+    sn: int,
+    payload: bytes = b"",
+    *,
+    type_byte: int = TYPE_BYTE_V2,
+    flag: int = 0,
+    session: int = 0,
+) -> bytes:
+    """Encode a uSS message header and payload."""
+    if len(payload) > 0xFFFF - 0x0A:
+        raise HaierLocalProtocolError(f"uSS payload too large: {len(payload)}")
+    hdr = struct.pack(
+        _HDR_FMT,
+        USS_CODE_BASE + info_type,
+        len(payload) + 0x0A,
+        type_byte & 0xFF,
+        flag & 0xFF,
+        sn & 0xFFFFFFFF,
+        0,
+        session & 0xFFFF,
+    )
+    return hdr + payload
+
+
+def decode_uss(buf: bytes | bytearray | memoryview) -> tuple[UssMessage, int]:
+    """Decode one uSS message from *buf*, returning ``(message, bytes_consumed)``."""
+    mv = memoryview(buf)
+    if len(mv) < _HDR_LEN:
+        raise IncompleteUssFrameError("incomplete uSS frame")
+    info_code, length, type_byte, flag, sn, _code2, session = struct.unpack_from(_HDR_FMT, mv, 0)
+    if length < 0x0A or not (USS_CODE_BASE <= info_code <= USS_CODE_BASE + 0xFF):
+        raise HaierLocalProtocolError(f"invalid uSS header: code=0x{info_code:x} len={length}")
+    total = 6 + length
+    if total > MAX_USS_BUF:
+        raise HaierLocalProtocolError(f"uSS frame length {total} exceeds buffer limit")
+    if len(mv) < total:
+        raise IncompleteUssFrameError("incomplete uSS frame body")
+    msg = UssMessage(
+        info_type=info_code - USS_CODE_BASE,
+        info_code=info_code,
+        type_byte=type_byte,
+        flag=flag,
+        sn=sn,
+        session=session,
+        payload=bytes(mv[_HDR_LEN:total]),
+    )
+    return msg, total
+
+
+def hello_frame(device_id: str, *, sn: int = 1) -> bytes:
+    """Build uSS v2 HELLO frame for *device_id*."""
+    return encode_uss(INFO_HELLO, sn, normalize_device_id(device_id), type_byte=TYPE_BYTE_V2)
+
+
+def parse_hello_resp(
+    msg: UssMessage, *, expected_version: int | None = None
+) -> tuple[int, int]:
+    """Validate HELLO_RESP and return ``(session, localkey_version)``."""
+    if msg.info_type != INFO_HELLO_RESP:
+        raise HaierLocalProtocolError(f"unexpected uSS handshake reply 0x{msg.info_code:x}")
+    if len(msg.payload) < 8:
+        raise HaierLocalProtocolError("truncated uSS HELLO_RESP payload")
+    status, version = struct.unpack_from(">II", msg.payload, 0)
+    if status != 1:
+        raise HaierLocalProtocolError(
+            f"haier uSS rejected handshake (status={status}); check device_id/mac"
+        )
+    if expected_version is not None and version and version != expected_version:
+        raise LocalKeyRotatedError(version, expected_version)
+    return msg.session, version
+
+
+def uss_aes_key(local_key: str) -> bytes:
+    """Derive 16-byte uSS AES-128 key as MD5 of the ASCII *local_key*."""
+    clean = local_key.strip()
+    if not clean:
+        raise LocalKeyAuthError("haier uSS requires localKey")
+    try:
+        raw = clean.encode("ascii")
+    except UnicodeEncodeError as err:
+        raise LocalKeyAuthError("haier uSS localKey must be ASCII") from err
+    return hashlib.md5(raw).digest()
+
+
+def _aes_cbc(key: bytes, data: bytes, *, decrypt: bool) -> bytes:
+    cipher = Cipher(algorithms.AES(key), modes.CBC(_ZERO_IV))
+    op = cipher.decryptor() if decrypt else cipher.encryptor()
+    return op.update(data) + op.finalize()
+
+
+def destuff_epp(blob: bytes) -> bytes:
+    """Unescape ``FF 55 -> FF`` inside an EPP frame starting with ``FF FF``."""
+    at = blob.find(EPP_HEAD)
+    if at < 0:
+        return blob
+    body = blob[at + 2 :]
+    if _EPP_ESCAPE not in body:
+        return blob
+    out = bytearray()
+    i = 0
+    while i < len(body):
+        b = body[i]
+        out.append(b)
+        i += 1
+        if b == 0xFF and i < len(body) and body[i] == 0x55:
+            i += 1
+    return blob[: at + 2] + bytes(out)
+
+
+def stuff_epp(frame: bytes) -> bytes:
+    """Escape ``FF -> FF 55`` after the leading ``FF FF`` delimiter of *frame*."""
+    if not frame.startswith(EPP_HEAD):
+        return frame
+    out = bytearray(EPP_HEAD)
+    for b in frame[2:]:
+        out.append(b)
+        if b == 0xFF:
+            out.append(0x55)
+    return bytes(out)
+
+
+def biz_decrypt(ciphertext: bytes, local_key: str) -> tuple[int, bytes]:
+    """Decrypt a uSS biz-data payload, verify integrity MD5, and return ``(biz_sn, body)``."""
+    n = (len(ciphertext) // 16) * 16
+    if n < 48:
+        raise LocalKeyAuthError("uSS biz ciphertext too short")
+    pt = _aes_cbc(uss_aes_key(local_key), ciphertext[:n], decrypt=True)
+    rawlen, sn = struct.unpack_from(">HI", pt, 0)
+    datalen = rawlen - 0x28
+    if not 0x28 < rawlen <= min(len(ciphertext) - 2, 0xE028) or 0x2A + datalen > len(pt):
+        raise LocalKeyAuthError(
+            f"uSS biz decrypt bad rawlen={rawlen} (payload={len(ciphertext)}B); check localKey"
+        )
+    if hashlib.md5(pt[0x26 : 0x26 + datalen + 4]).digest() != pt[6:22]:
+        raise LocalKeyAuthError("uSS biz MD5 integrity check failed; wrong or stale localKey")
+    return sn, pt[0x2A : 0x2A + datalen]
+
+
+def biz_encrypt(sn: int, data: bytes, local_key: str, *, pre4: bytes | None = None) -> bytes:
+    """Encrypt an outbound biz-data payload with AES-128-CBC (IV=0) and 5-digit nonce trailer."""
+    if len(data) > _MAX_BIZ_DATA_LEN:
+        raise HaierLocalProtocolError(f"uSS biz payload too large: {len(data)}")
+    if pre4 is None:
+        nonce5 = f"{secrets.randbelow(90000) + 10000}".encode("ascii")
+    else:
+        if len(pre4) < 4:
+            raise HaierLocalProtocolError("uSS biz pre4 nonce must be at least 4 bytes")
+        if len(pre4) == 4:
+            nonce5 = pre4 + f"{secrets.randbelow(10)}".encode("ascii")
+        else:
+            nonce5 = pre4[:5]
+    pre4b = nonce5[:4]
+    rawlen = 0x28 + len(data)
+    pt = (
+        struct.pack(">HI", rawlen, sn & 0xFFFFFFFF)
+        + hashlib.md5(pre4b + data).digest()
+        + b"\x00" * 16
+        + pre4b
+        + data
+    )
+    if len(pt) % 16:
+        pt += b"\x00" * (16 - len(pt) % 16)
+    return _aes_cbc(uss_aes_key(local_key), pt, decrypt=False) + nonce5
+
+
+def build_epp_frame(frame_type: int, cmd: bytes, data: bytes = b"") -> bytes:
+    """Build an EPP ``FF FF | len | 00*6 | type | cmd(2) | data | checksum`` frame."""
+    if len(cmd) != 2:
+        raise HaierLocalProtocolError("EPP cmd must be exactly 2 bytes")
+    payload = b"\x00" * 6 + bytes([frame_type & 0xFF]) + cmd + data
+    body_len = len(payload) + 1
+    if body_len > 0xFF:
+        raise HaierLocalProtocolError(f"EPP frame body too large: {body_len}")
+    body = bytes([body_len]) + payload
+    checksum = (sum(body) + 0x55 * body.count(0xFF)) & 0xFF
+    return EPP_HEAD + body + bytes([checksum])
+
+
+def build_cae_op_request(epp_frame: bytes, device_id: str, counter: int = 1) -> bytes:
+    """Wrap an EPP frame inside a CAE 0x2714 outbound request envelope."""
+    wire = stuff_epp(epp_frame)
+    return (
+        struct.pack(">I", CAE_OP_REQUEST)
+        + b"\x00" * 36
+        + normalize_device_id(device_id)
+        + struct.pack(">II", counter & 0xFFFFFFFF, len(wire))
+        + wire
+    )
+
+
+def read_epp_field(data: bytes, start_word: int, start_bit: int, length: int) -> int | None:
+    """Extract an unsigned bitfield from a 16-bit big-endian word array (1-based *start_word*)."""
+    if start_word < 1 or start_bit < 0 or length <= 0:
+        return None
+    high = start_word - start_bit // 16
+    low = start_word - (start_bit + length - 1) // 16
+    end = 2 * high
+    if low < 1 or end > len(data):
+        return None
+    raw = int.from_bytes(data[2 * (low - 1) : end], "big")
+    return (raw >> (start_bit % 16)) & ((1 << length) - 1)
+
+
+def _try_parse_epp_candidate(candidate: bytes) -> tuple[int, bytes, bytes] | None:
+    if not candidate.startswith(EPP_HEAD):
+        return None
+    frame = destuff_epp(candidate)
+    if len(frame) < 13:
+        return None
+    declared = frame[2]
+    end = 2 + declared  # index of trailing checksum byte
+    if declared < 10 or end >= len(frame):
+        return None
+    body = frame[2:end]
+    got_cs = frame[end]
+    raw_sum = sum(body) & 0xFF
+    stuffed_sum = (raw_sum + 0x55 * body.count(0xFF)) & 0xFF
+    if got_cs not in (raw_sum, stuffed_sum):
+        return None
+    return frame[9], bytes(frame[10:12]), bytes(frame[12:end])
+
+
+def epp_frame_parts(blob: bytes) -> tuple[int, bytes, bytes] | None:
+    """Extract and checksum-validate ``(frame_type, cmd, data)`` from a CAE/EPP payload."""
+    candidates: list[bytes] = []
+    if len(blob) >= 82:
+        (op,) = struct.unpack_from(">I", blob, 0)
+        if op == CAE_OP_REPORT and blob[80:82] == EPP_HEAD:
+            (cae_len,) = struct.unpack_from(">H", blob, 78)
+            if 13 <= cae_len <= len(blob) - 80:
+                candidates.append(blob[80 : 80 + cae_len])
+            candidates.append(blob[80:])
+        elif op == CAE_OP_REQUEST and blob[80:82] == EPP_HEAD:
+            (cae_len,) = struct.unpack_from(">I", blob, 76)
+            if 13 <= cae_len <= len(blob) - 80:
+                candidates.append(blob[80 : 80 + cae_len])
+            candidates.append(blob[80:])
+
+    for candidate in candidates:
+        parsed = _try_parse_epp_candidate(candidate)
+        if parsed is not None:
+            return parsed
+
+    pos = 0
+    while True:
+        at = blob.find(EPP_HEAD, pos)
+        if at < 0:
+            return None
+        parsed = _try_parse_epp_candidate(blob[at:])
+        if parsed is not None:
+            return parsed
+        pos = at + 2

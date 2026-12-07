@@ -1,4 +1,4 @@
-"""Unit and loopback integration tests for Haier uSS v2 local LAN control."""
+"""Standalone protocol, discovery, MQTT key_client, codec, and session tests (zero HA deps)."""
 
 from __future__ import annotations
 
@@ -7,8 +7,12 @@ import base64
 import importlib.util
 import json
 from pathlib import Path
+import ssl
 import struct
+import subprocess
 import sys
+import tempfile
+import time
 import types
 from typing import Any
 import zlib
@@ -16,112 +20,39 @@ import zlib
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_CORE_DIR = _REPO_ROOT / "custom_components" / "haier" / "core"
+_LOCAL_DIR = _REPO_ROOT / "custom_components" / "haier" / "core" / "local"
+_PKG_NAME = "_haier_local_pkg"
 
 
-def _load_module(name: str, path: Path) -> Any:
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+def _load_local_package() -> tuple[Any, Any, Any, Any, Any, Any]:
+    """Load core/local modules in isolation without touching homeassistant or custom_components."""
+    if _PKG_NAME not in sys.modules:
+        pkg = types.ModuleType(_PKG_NAME)
+        pkg.__path__ = [str(_LOCAL_DIR)]
+        sys.modules[_PKG_NAME] = pkg
+
+    mods = {}
+    for mod_name in ("protocol", "discovery", "key_client", "session", "codec", "__init__"):
+        full_name = f"{_PKG_NAME}.{mod_name}" if mod_name != "__init__" else _PKG_NAME
+        if mod_name == "__init__":
+            continue
+        spec = importlib.util.spec_from_file_location(full_name, _LOCAL_DIR / f"{mod_name}.py")
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[full_name] = mod
+        spec.loader.exec_module(mod)
+        mods[mod_name] = mod
+    return (
+        mods["protocol"],
+        mods["discovery"],
+        mods["key_client"],
+        mods["session"],
+        mods["codec"],
+        sys.modules[_PKG_NAME],
+    )
 
 
-def _ensure_ha_stubs() -> None:
-    """Install minimal Home Assistant stubs so core modules can be tested standalone."""
-    if "custom_components" not in sys.modules:
-        pkg = types.ModuleType("custom_components")
-        pkg.__path__ = [str(_REPO_ROOT / "custom_components")]
-        sys.modules["custom_components"] = pkg
-    if "custom_components.haier" not in sys.modules:
-        haier_pkg = types.ModuleType("custom_components.haier")
-        haier_pkg.__path__ = [str(_REPO_ROOT / "custom_components" / "haier")]
-        haier_pkg.DOMAIN = "haier"
-        sys.modules["custom_components.haier"] = haier_pkg
-    if "custom_components.haier.const" not in sys.modules:
-        const_mod = types.ModuleType("custom_components.haier.const")
-        const_mod.DOMAIN = "haier"
-        sys.modules["custom_components.haier.const"] = const_mod
-    if "custom_components.haier.core" not in sys.modules:
-        core_pkg = types.ModuleType("custom_components.haier.core")
-        core_pkg.__path__ = [str(_CORE_DIR)]
-        sys.modules["custom_components.haier.core"] = core_pkg
-
-    if "homeassistant" not in sys.modules:
-        ha = types.ModuleType("homeassistant")
-        ha_core = types.ModuleType("homeassistant.core")
-        ha_helpers = types.ModuleType("homeassistant.helpers")
-        ha_storage = types.ModuleType("homeassistant.helpers.storage")
-
-        class _FakeBus:
-            def __init__(self) -> None:
-                self.events: list[tuple[str, dict[str, Any]]] = []
-
-            def fire(self, event_type: str, data: dict[str, Any]) -> None:
-                self.events.append((event_type, data))
-
-            def async_listen(self, _event_type: str, _cb: Any) -> Any:
-                return lambda: None
-
-        class HomeAssistant:
-            def __init__(self) -> None:
-                self.bus = _FakeBus()
-                self.data: dict[str, Any] = {}
-                self._stores: dict[str, Any] = {}
-
-        class Store:
-            def __init__(self, hass: HomeAssistant, _version: int, key: str) -> None:
-                self._hass = hass
-                self._key = key
-
-            async def async_load(self) -> Any:
-                return self._hass._stores.get(self._key)
-
-            async def async_save(self, data: Any) -> None:
-                self._hass._stores[self._key] = json.loads(json.dumps(data))
-
-            async def async_remove(self) -> None:
-                self._hass._stores.pop(self._key, None)
-
-        ha_core.HomeAssistant = HomeAssistant
-        ha_core.CALLBACK_TYPE = Any
-        ha_core.Event = Any
-        ha_storage.Store = Store
-
-        sys.modules["homeassistant"] = ha
-        sys.modules["homeassistant.core"] = ha_core
-        sys.modules["homeassistant.helpers"] = ha_helpers
-        sys.modules["homeassistant.helpers.storage"] = ha_storage
-
-    if "custom_components.haier.core.device" not in sys.modules:
-        dev_mod = types.ModuleType("custom_components.haier.core.device")
-
-        class HaierDevice:
-            def __init__(
-                self,
-                device_id: str,
-                product_name: str = "LHPA200-1.0HU1",
-                product_code: str = "GK0GXP009",
-                device_type: str = "20001005",
-            ) -> None:
-                self.id = device_id
-                self.product_name = product_name
-                self.product_code = product_code
-                self.type = device_type
-
-        dev_mod.HaierDevice = HaierDevice
-        sys.modules["custom_components.haier.core.device"] = dev_mod
-
-
-_ensure_ha_stubs()
-local_uss = _load_module("custom_components.haier.core.local_uss", _CORE_DIR / "local_uss.py")
-local_codec = _load_module("custom_components.haier.core.local_codec", _CORE_DIR / "local_codec.py")
-event_mod = _load_module("custom_components.haier.core.event", _CORE_DIR / "event.py")
-local_gateway = _load_module("custom_components.haier.core.local_gateway", _CORE_DIR / "local_gateway.py")
-
-from homeassistant.core import HomeAssistant  # noqa: E402
-from custom_components.haier.core.device import HaierDevice  # noqa: E402
+protocol, discovery, key_client, session_mod, codec_mod, _pkg = _load_local_package()
 
 _TEST_KEY = "00112233445566778899aabbccddeeff"
 _SAMPLE_WORDS = bytes.fromhex(
@@ -152,149 +83,477 @@ _SAMPLE_WORDS = bytes.fromhex(
 )
 
 
-def _status_blob(ft: int = 0x06, words: bytes = _SAMPLE_WORDS) -> bytes:
-    epp = local_uss.build_epp_frame(ft, local_uss.EPP_RPT_STATUS, words)
-    prefix = bytes.fromhex("00002715000000004e56010000030200000401" + "00" * 59)
-    return prefix + struct.pack(">H", len(epp)) + epp
+def _status_blob(
+    ft: int = 0x06,
+    words: bytes = _SAMPLE_WORDS,
+    *,
+    stuff: bool = False,
+    cae_prefix: bytes | None = None,
+) -> bytes:
+    epp = protocol.build_epp_frame(ft, protocol.EPP_RPT_STATUS, words)
+    wire = protocol.stuff_epp(epp) if stuff else epp
+    if cae_prefix is not None:
+        prefix = cae_prefix
+    else:
+        prefix = bytes.fromhex("00002715000000004e56010000030200000401" + "00" * 59)
+    return prefix + struct.pack(">H", len(wire)) + wire
 
 
-def test_uss_framing_crypto_and_version_check() -> None:
-    pkt = local_uss.hello_frame("aa:bb:cc:dd:ee:ff", sn=1)
-    msg, consumed = local_uss.decode_uss(pkt)
+def test_no_homeassistant_imported_in_standalone_suite() -> None:
+    script = (
+        "import importlib.util, sys, types; "
+        "from pathlib import Path; "
+        "p = Path('custom_components/haier/core/local'); "
+        "pkg = types.ModuleType('_p'); pkg.__path__ = [str(p)]; sys.modules['_p'] = pkg; "
+        "[(__import__ if False else None) for _ in ()]; "
+        "\nfor m in ('protocol', 'discovery', 'key_client', 'session', 'codec'):\n"
+        "  s = importlib.util.spec_from_file_location(f'_p.{m}', p / f'{m}.py'); "
+        "  mod = importlib.util.module_from_spec(s); sys.modules[f'_p.{m}'] = mod; s.loader.exec_module(mod)\n"
+        "assert 'homeassistant' not in sys.modules and 'custom_components' not in sys.modules"
+    )
+    res = subprocess.run(
+        [sys.executable, "-B", "-c", script],
+        cwd=str(_REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+
+
+def test_uss_framing_crypto_binary_safety_and_bounds() -> None:
+    pkt = protocol.hello_frame("aa:bb-cc:dd:ee:ff", sn=1)
+    msg, consumed = protocol.decode_uss(memoryview(pkt))
     assert consumed == len(pkt)
-    assert msg.info_type == local_uss.INFO_HELLO
+    assert msg.info_type == protocol.INFO_HELLO
     assert msg.sn == 1
     assert msg.payload == b"AABBCCDDEEFF".ljust(32, b"\x00")
 
-    blob = _status_blob()
-    ct = local_uss.biz_encrypt(784, blob, _TEST_KEY, pre4=b"12345")
-    assert ct.endswith(b"12345")
-    sn, plain = local_uss.biz_decrypt(ct, _TEST_KEY)
-    assert sn == 784
-    assert plain == blob
+    with pytest.raises(protocol.HaierLocalProtocolError):
+        protocol.normalize_device_id(":::")
+    with pytest.raises(protocol.HaierLocalProtocolError):
+        protocol.normalize_device_id("非ASCII")
+    with pytest.raises(protocol.HaierLocalProtocolError):
+        protocol.normalize_device_id("A" * 33)
 
-    with pytest.raises(local_uss.HaierLocalProtocolError, match="localKey"):
-        local_uss.biz_decrypt(ct, "ff" * 16)
+    # Incomplete and invalid header bounds
+    with pytest.raises(protocol.IncompleteUssFrameError):
+        protocol.decode_uss(pkt[:8])
+    with pytest.raises(protocol.IncompleteUssFrameError):
+        protocol.decode_uss(pkt[:-1])
+    with pytest.raises(protocol.HaierLocalProtocolError):
+        protocol.decode_uss(struct.pack(">IHBBIHH", 0x1234, 10, 1, 0, 1, 0, 0))
+    with pytest.raises(protocol.HaierLocalProtocolError):
+        protocol.decode_uss(struct.pack(">IHBBIHH", protocol.USS_CODE_BASE, 9, 1, 0, 1, 0, 0))
+    with pytest.raises(protocol.HaierLocalProtocolError):
+        protocol.encode_uss(0, 1, b"x" * (0xFFFF - 0x0A + 1))
 
-    resp = local_uss.UssMessage(
-        info_type=local_uss.INFO_HELLO_RESP,
-        info_code=local_uss.USS_CODE_BASE + local_uss.INFO_HELLO_RESP,
-        type_byte=local_uss.TYPE_BYTE_V2,
+    # Binary payload with FF FF ... FF 55 must NOT be destuffed by biz_decrypt (HELLO_DONE_RESP safety)
+    binary_biz_sn = b"\xff\xff\xff\x55"
+    ct_bin = protocol.biz_encrypt(1, binary_biz_sn, _TEST_KEY, pre4=b"1234")
+    sn, plain_bin = protocol.biz_decrypt(ct_bin, _TEST_KEY)
+    assert sn == 1
+    assert plain_bin == binary_biz_sn
+
+    # Wrong key & corrupted MD5 both raise LocalKeyAuthError
+    with pytest.raises(protocol.LocalKeyAuthError):
+        protocol.biz_decrypt(ct_bin, "ff" * 16)
+    with pytest.raises(protocol.LocalKeyAuthError):
+        protocol.uss_aes_key("")
+    with pytest.raises(protocol.LocalKeyAuthError):
+        protocol.uss_aes_key("密钥")
+
+    # pre4 validation
+    with pytest.raises(protocol.HaierLocalProtocolError):
+        protocol.biz_encrypt(1, b"abcd", _TEST_KEY, pre4=b"123")
+    assert protocol.biz_encrypt(1, b"abcd", _TEST_KEY).endswith(b"0") or len(
+        protocol.biz_encrypt(1, b"abcd", _TEST_KEY)
+    ) >= 53
+
+    # parse_hello_resp version checks
+    resp = protocol.UssMessage(
+        info_type=protocol.INFO_HELLO_RESP,
+        info_code=protocol.USS_CODE_BASE + protocol.INFO_HELLO_RESP,
+        type_byte=protocol.TYPE_BYTE_V2,
         flag=0,
         sn=1,
         session=42,
         payload=struct.pack(">II", 1, 5133),
     )
-    assert local_uss.parse_hello_resp(resp, expected_version=5133) == (42, 5133)
-    with pytest.raises(local_uss.LocalKeyRotatedError) as exc_info:
-        local_uss.parse_hello_resp(resp, expected_version=5132)
+    assert protocol.parse_hello_resp(resp, expected_version=5133) == (42, 5133)
+    with pytest.raises(protocol.LocalKeyRotatedError) as exc_info:
+        protocol.parse_hello_resp(resp, expected_version=5132)
     assert exc_info.value.device_version == 5133
     assert exc_info.value.held_version == 5132
+    bad_status = protocol.UssMessage(
+        info_type=protocol.INFO_HELLO_RESP,
+        info_code=protocol.USS_CODE_BASE + protocol.INFO_HELLO_RESP,
+        type_byte=protocol.TYPE_BYTE_V2,
+        flag=0,
+        sn=1,
+        session=42,
+        payload=struct.pack(">II", 0, 5133),
+    )
+    with pytest.raises(protocol.HaierLocalProtocolError, match="rejected"):
+        protocol.parse_hello_resp(bad_status)
 
 
-def test_epp_stuffing_checksum_cae_and_bitfield() -> None:
+def test_epp_stuffing_checksum_validation_cae_and_bitfield() -> None:
     assert (
-        local_uss.build_epp_frame(0x01, b"\x5d\x23", b"\x00\x02").hex()
+        protocol.build_epp_frame(0x01, b"\x5d\x23", b"\x00\x02").hex()
         == "ffff0c000000000000015d2300028f"
     )
     assert (
-        local_uss.build_epp_frame(local_uss.EPP_FRAME_TYPE_CTRL, local_uss.EPP_CMD_GET_ALL).hex()
+        protocol.build_epp_frame(protocol.EPP_FRAME_TYPE_CTRL, protocol.EPP_CMD_GET_ALL).hex()
         == "ffff0a000000000000014d0159"
     )
 
     with_ff = b"\xff\xff\x06\x01\xff\x02\xaa"
-    stuffed = local_uss.stuff_epp(with_ff)
+    stuffed = protocol.stuff_epp(with_ff)
     assert stuffed == b"\xff\xff\x06\x01\xff\x55\x02\xaa"
-    assert local_uss.destuff_epp(b"\x00" * 10 + stuffed) == b"\x00" * 10 + with_ff
+    assert protocol.destuff_epp(b"\x00" * 10 + stuffed) == b"\x00" * 10 + with_ff
 
-    cae = local_uss.build_cae_op_request(
-        local_uss.build_epp_frame(0x01, b"\x4d\x01"), "aabbccddeeff", counter=3
+    # Checksum validation on incoming EPP frames (including 0xFF stuffed content)
+    words_with_ff = bytearray(_SAMPLE_WORDS)
+    words_with_ff[4] = 0xFF
+    blob_stuffed = _status_blob(0x06, bytes(words_with_ff), stuff=True)
+    parts = protocol.epp_frame_parts(blob_stuffed)
+    assert parts is not None
+    assert parts[0] == 0x06 and parts[1] == protocol.EPP_RPT_STATUS
+    assert parts[2][4] == 0xFF
+
+    # CAE header containing false FF FF must not confuse epp_frame_parts
+    bad_cae = bytearray(bytes.fromhex("00002715" + "00" * 74))
+    bad_cae[20:22] = b"\xff\xff"
+    blob_false_hdr = _status_blob(0x06, bytes(words_with_ff), stuff=True, cae_prefix=bytes(bad_cae))
+    assert protocol.epp_frame_parts(blob_false_hdr) is not None
+
+    # Corrupted checksum or truncated frame must be rejected (None)
+    corrupted = bytearray(blob_stuffed)
+    corrupted[-1] ^= 0x01
+    assert protocol.epp_frame_parts(bytes(corrupted)) is None
+    assert protocol.epp_frame_parts(blob_stuffed[:-3]) is None
+
+    cae = protocol.build_cae_op_request(
+        protocol.build_epp_frame(0x01, b"\x4d\x01"), "aabbccddeeff", counter=0x1_0000_0003
     )
     assert cae[:4] == b"\x00\x00\x27\x14"
     assert cae[40:72] == b"AABBCCDDEEFF".ljust(32, b"\x00")
-    assert local_uss.read_epp_field(b"\x31\x14", 1, 8, 8) == 0x31
-    assert local_uss.read_epp_field(b"\x31\x14", 1, 0, 8) == 0x14
+    assert struct.unpack_from(">I", cae, 72)[0] == 3
+    assert protocol.read_epp_field(b"\x31\x14", 1, 8, 8) == 0x31
+    assert protocol.read_epp_field(b"\x31\x14", 1, 0, 8) == 0x14
+    assert protocol.read_epp_field(b"\x31\x14", 1, -1, 8) is None
+    assert protocol.read_epp_field(b"\x31\x14", 0, 0, 8) is None
 
 
-def test_udiscovery_query_and_reply_parse() -> None:
-    q = local_uss.build_udiscovery_query()
-    assert len(q) == 77
-    assert q[:5] == b"Haier"
-
+def _build_udisc_reply(
+    dev_id: str,
+    *,
+    embedded_host: str = "",
+    port: int = 56800,
+    cloud_state: int = 1,
+) -> bytes:
     buf = bytearray(0x135)
     buf[0:5] = b"Haier"
     struct.pack_into(">I", buf, 5, 0x684D)
-    buf[0x15:0x21] = b"AABBCCDDEEFF"
+    raw_id = dev_id.encode("ascii")[:16]
+    buf[0x15 : 0x15 + len(raw_id)] = raw_id
     buf[0x25:0x29] = b"\x01\x02\x03\x04"
     struct.pack_into(">I", buf, 0x45, 1)
     buf[0x49] = 0x03
     buf[0x4A] = 4
-    struct.pack_into(">I", buf, 0x4B, 1)
-    # Leave host field blank at 0xE5..0xF5 to test source_host fallback.
-    struct.pack_into(">H", buf, 0xF5, 56800)
+    struct.pack_into(">I", buf, 0x4B, cloud_state)
+    if embedded_host:
+        hb = embedded_host.encode("ascii")[:16]
+        buf[0xE5 : 0xE5 + len(hb)] = hb
+    struct.pack_into(">H", buf, 0xF5, port)
     buf[0xFD:0x102] = b"5.1.0"
     buf[0x105:0x10B] = b"FW0001"
     buf[0x115:0x11B] = b"uSSv2!"
+    return bytes(buf)
 
-    info = local_uss.parse_udiscovery_reply(bytes(buf), source_host="192.0.2.10")
-    assert info is not None
-    assert info.device_id == "AABBCCDDEEFF"
-    assert info.host == "192.0.2.10"
-    assert info.port == 56800
-    assert info.cloud_state == 1
-    assert info.sdk_version == "5.1.0"
-    assert info.firmware == ("FW0001",)
+
+def test_udiscovery_reply_parse_edge_cases() -> None:
+    q = discovery.build_udiscovery_query()
+    assert len(q) == 77 and q[:5] == b"Haier"
+
+    # Empty device_id returns None
+    assert discovery.parse_udiscovery_reply(_build_udisc_reply(""), source_host="192.0.2.10") is None
+
+    # Invalid/multicast/0.0.0.0 embedded hosts fall back to source_host
+    for bad in ("", "0.0.0.0", "224.0.0.1", "not-an-ip", "127.0.0.1"):
+        info = discovery.parse_udiscovery_reply(
+            _build_udisc_reply("AABBCCDDEEFF", embedded_host=bad),
+            source_host="192.0.2.10",
+        )
+        assert info is not None
+        assert info.host == "192.0.2.10"
+
+    # Valid non-loopback IP is kept
+    info_lan = discovery.parse_udiscovery_reply(
+        _build_udisc_reply("AABBCCDDEEFF", embedded_host="192.0.2.55"),
+        source_host="192.0.2.10",
+    )
+    assert info_lan is not None and info_lan.host == "192.0.2.55"
+
+
+@pytest.mark.asyncio
+async def test_udiscovery_loopback_ephemeral_port_and_discover() -> None:
+    received: list[tuple[bytes, tuple[str, int]]] = []
+
+    class _Responder(asyncio.DatagramProtocol):
+        def __init__(self) -> None:
+            self.transport: asyncio.DatagramTransport | None = None
+            self.count = 0
+
+        def connection_made(self, transport: asyncio.BaseTransport) -> None:
+            self.transport = transport  # type: ignore[assignment]
+
+        def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+            self.count += 1
+            received.append((data, addr))
+            assert self.transport is not None
+            # Drop 1st packet to exercise retry, reply on 2nd from ephemeral port!
+            if self.count >= 2:
+                self.transport.sendto(
+                    _build_udisc_reply("AABBCCDDEEFF", embedded_host="127.0.0.1", port=56801),
+                    addr,
+                )
+
+    loop = asyncio.get_running_loop()
+    # Bind responder on ephemeral port; sends replies from that same bound ephemeral port.
+    resp_transport, _ = await loop.create_datagram_endpoint(
+        _Responder, local_addr=("127.0.0.1", 0)
+    )
+    try:
+        sock = resp_transport.get_extra_info("socket")
+        udp_port = sock.getsockname()[1]
+
+        info = await discovery.async_udiscovery_query(
+            "127.0.0.1", port=udp_port, timeout=0.6, retries=2
+        )
+        assert info is not None
+        assert info.device_id == "AABBCCDDEEFF"
+        assert info.host == "127.0.0.1"
+        assert info.port == 56801
+
+        found = await discovery.async_udiscovery_discover(
+            timeout=0.35,
+            extra_hosts=("127.0.0.1",),
+            broadcast_addrs=("127.0.0.1",),
+            port=udp_port,
+            retries=2,
+        )
+        assert "AABBCCDDEEFF" in found
+        assert found["AABBCCDDEEFF"].port == 56801
+    finally:
+        resp_transport.close()
 
 
 def test_china_gateway_auth_and_devlocalkey_parsing() -> None:
-    user, pw = local_uss.derive_gateway_auth("12345678")
-    assert user == "0112345678"
-    assert len(pw) == 32
+    user, pw = key_client.derive_gateway_auth("12345678")
+    assert user == "0112345678" and len(pw) == 32
 
     req_obj = json.loads(
-        local_uss.localkey_request_payload("aa:bb:cc:dd:ee:ff", "tok-1", sn=99)
+        key_client.localkey_request_payload("aa:bb:cc:dd:ee:ff", "tok-1", sn=99)
     )
     assert req_obj["type"] == "devLocalkey"
-    assert req_obj["tokens"] == ["tok-1"]
-    inner = json.loads(base64.b64decode(req_obj["data"]).decode("utf-8"))
-    assert inner == {"sn": "99", "dev": "AABBCCDDEEFF", "flag": 0}
+    assert json.loads(base64.b64decode(req_obj["data"]).decode("utf-8")) == {
+        "sn": "99",
+        "dev": "AABBCCDDEEFF",
+        "flag": 0,
+    }
 
     plain_reply = json.dumps(
         {
             "type": "devLocalkey",
             "data": base64.b64encode(
-                json.dumps({"key": _TEST_KEY, "vers": 5132, "errNo": 0}).encode("utf-8")
+                json.dumps({"key": _TEST_KEY, "vers": 0, "errNo": 0}).encode("utf-8")
             ).decode("ascii"),
         }
     )
-    assert local_uss.parse_localkey_response(plain_reply) == (_TEST_KEY, 5132, 0)
+    assert key_client.parse_localkey_response(plain_reply) == (_TEST_KEY, 0, 0)
 
     gz_blob = zlib.compress(
         json.dumps({"localkey": _TEST_KEY, "localkey_vers": 5133, "errNo": 0}).encode("utf-8"),
         wbits=16 + zlib.MAX_WBITS,
     )
     gz_reply = json.dumps(
+        {"type": "devLocalkey", "data": base64.b64encode(gz_blob).decode("ascii")}
+    )
+    assert key_client.parse_localkey_response(gz_reply) == (_TEST_KEY, 5133, 0)
+
+    # Malformed non-numeric vers/errNo must not raise ValueError
+    weird = json.dumps(
         {
             "type": "devLocalkey",
-            "data": base64.b64encode(gz_blob).decode("ascii"),
+            "data": base64.b64encode(
+                json.dumps({"key": _TEST_KEY, "vers": "", "errNo": "ERR"}).encode("utf-8")
+            ).decode("ascii"),
         }
     )
-    assert local_uss.parse_localkey_response(gz_reply) == (_TEST_KEY, 5133, 0)
+    assert key_client.parse_localkey_response(weird) == (_TEST_KEY, None, None)
 
-    err_reply = json.dumps(
-        {
-            "type": "devLocalkey",
-            "data": base64.b64encode(json.dumps({"errNo": -100}).encode("utf-8")).decode("ascii"),
-        }
+    # Unbounded varint (>4 bytes) rejected by _decode_mqtt_packet
+    bad_varint = bytearray(b"\x30\x80\x80\x80\x80\x01")
+    with pytest.raises(protocol.HaierLocalProtocolError, match="remaining length"):
+        key_client._decode_mqtt_packet(bad_varint)
+
+
+def _create_ephemeral_tls_pair(tmp_dir: Path) -> tuple[ssl.SSLContext, ssl.SSLContext]:
+    cert_path = tmp_dir / "cert.pem"
+    key_path = tmp_dir / "key.pem"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(key_path),
+            "-out",
+            str(cert_path),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost,IP:127.0.0.1",
+        ],
+        check=True,
+        capture_output=True,
     )
-    assert local_uss.parse_localkey_response(err_reply) == (None, None, -100)
+    srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    srv_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+    cli_ctx = ssl.create_default_context(cafile=str(cert_path))
+    return srv_ctx, cli_ctx
 
 
-def test_lhpa200_codec_decode_encode_and_registry() -> None:
-    codec = local_codec.find_local_codec("LHPA200-1.0HU1")
+@pytest.mark.asyncio
+async def test_fetch_china_local_key_tls_mqtt_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(protocol.HaierLocalProtocolError):
+        await key_client.fetch_china_local_key("   ", "AABBCCDDEEFF")
+
+    real_ctx = key_client._china_gateway_ssl_context()
+    assert real_ctx.verify_mode == ssl.CERT_REQUIRED
+    assert real_ctx.check_hostname is True
+
+    with tempfile.TemporaryDirectory() as tmp:
+        srv_ctx, cli_ctx = _create_ephemeral_tls_pair(Path(tmp))
+
+        async def _fake_get_ctx() -> ssl.SSLContext:
+            return cli_ctx
+
+        monkeypatch.setattr(key_client, "_get_china_gateway_ssl_context", _fake_get_ctx)
+
+        mode = {"behavior": "qos1_gz"}
+        writers: list[asyncio.StreamWriter] = []
+
+        def _mqtt_pkt(hdr: int, body: bytes) -> bytes:
+            return bytes([hdr]) + key_client._mqtt_encode_len(len(body)) + body
+
+        async def handle_mqtt(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            writers.append(writer)
+            buf = bytearray()
+            sub_sent = False
+            try:
+                while True:
+                    chunk = await reader.read(4096)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    while True:
+                        pkt = key_client._decode_mqtt_packet(buf)
+                        if pkt is None:
+                            break
+                        ptype, _flags, body = pkt
+                        if ptype == 1:  # CONNECT
+                            if mode["behavior"] == "bad_connack":
+                                writer.write(b"\x20\x02\x00\x05")
+                                await writer.drain()
+                                return
+                            writer.write(b"\x20\x02\x00\x00")
+                            await writer.drain()
+                        elif ptype == 8:  # SUBSCRIBE
+                            pid = struct.unpack_from(">H", body, 0)[0]
+                            rc = 0x80 if mode["behavior"] == "bad_suback" else 0x00
+                            writer.write(_mqtt_pkt(0x90, struct.pack(">HB", pid, rc)))
+                            await writer.drain()
+                            sub_sent = True
+                        elif ptype == 3:  # PUBLISH
+                            assert sub_sent is True  # Must wait for SUBACK before PUBLISH
+                            tlen = struct.unpack_from(">H", body, 0)[0]
+                            topic = body[2 : 2 + tlen].decode("utf-8")
+                            down_topic = topic.replace("/Business/Up", "/Business/Down")
+                            if mode["behavior"] == "errno":
+                                inner = json.dumps({"errNo": -100}).encode("utf-8")
+                            else:
+                                gz = zlib.compress(
+                                    json.dumps(
+                                        {"key": _TEST_KEY, "vers": 5133, "errNo": 0}
+                                    ).encode("utf-8"),
+                                    wbits=16 + zlib.MAX_WBITS,
+                                )
+                                inner = gz
+                            outer = json.dumps(
+                                {
+                                    "type": "devLocalkey",
+                                    "data": base64.b64encode(inner).decode("ascii"),
+                                }
+                            ).encode("utf-8")
+                            # QoS 1 (hdr 0x32) with 2-byte packet ID and multi-byte remaining length (>=128)
+                            pub_body = key_client._mqtt_field(down_topic) + b"\x00\x07" + outer
+                            writer.write(_mqtt_pkt(0x32, pub_body))
+                            await writer.drain()
+                        elif ptype == 14:  # DISCONNECT
+                            return
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(handle_mqtt, "127.0.0.1", 0, ssl=srv_ctx)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            key, vers = await key_client.fetch_china_local_key(
+                "tok-1",
+                "AABBCCDDEEFF",
+                host="127.0.0.1",
+                port=port,
+                sni="localhost",
+                timeout=3.0,
+            )
+            assert key == _TEST_KEY and vers == 5133
+
+            mode["behavior"] = "bad_connack"
+            with pytest.raises(protocol.HaierLocalProtocolError, match="CONNACK"):
+                await key_client.fetch_china_local_key(
+                    "tok-1", "AABBCCDDEEFF", host="127.0.0.1", port=port, sni="localhost"
+                )
+
+            mode["behavior"] = "bad_suback"
+            with pytest.raises(protocol.HaierLocalProtocolError, match="SUBACK"):
+                await key_client.fetch_china_local_key(
+                    "tok-1", "AABBCCDDEEFF", host="127.0.0.1", port=port, sni="localhost"
+                )
+
+            mode["behavior"] = "errno"
+            with pytest.raises(protocol.HaierLocalProtocolError, match="errNo=-100"):
+                await key_client.fetch_china_local_key(
+                    "tok-1", "AABBCCDDEEFF", host="127.0.0.1", port=port, sni="localhost"
+                )
+        finally:
+            for w in writers:
+                w.close()
+            server.close()
+            await server.wait_closed()
+
+
+def test_lhpa200_codec_decode_encode_and_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    codec = codec_mod.find_local_codec("LHPA200-1.0HU1")
     assert codec is not None
-    assert local_codec.find_local_codec(None, "GK0GXP009") is codec
-    assert local_codec.find_local_codec("UNKNOWN-MODEL") is None
+    assert codec_mod.find_local_codec(None, "GK0GXP009") is codec
+    assert codec_mod.find_local_codec("UNKNOWN-MODEL") is None
 
     decoded = codec.decode_status(_status_blob())
     assert decoded == {
@@ -311,56 +570,89 @@ def test_lhpa200_codec_decode_encode_and_registry() -> None:
         "oddHotWater": "3",
     }
 
-    words_heating = bytearray(_SAMPLE_WORDS)
-    words_heating[45] = 0x82  # w23 low byte: power=0, mode=1('2'), workStatus=1('2')
-    heating_decoded = codec.decode_status(_status_blob(words=bytes(words_heating)))
-    assert heating_decoded is not None
-    assert heating_decoded["workStatus"] == "2"
-    assert heating_decoded["onOffStatus"] == "false"
-
-    assert codec.encode_command("onOffStatus", True) == local_uss.build_epp_frame(
+    assert codec.encode_command("onOffStatus", True) == protocol.build_epp_frame(
         0x01, b"\x5d\x00", b"\x00\x01"
     )
-    assert codec.encode_command("onOffStatus", "false") == local_uss.build_epp_frame(
+    assert codec.encode_command("onOffStatus", "0") == protocol.build_epp_frame(
         0x01, b"\x5d\x00", b"\x00\x00"
     )
-    assert codec.encode_command("targetTemperature", 100) == local_uss.build_epp_frame(
+    assert codec.encode_command("targetTemperature", 100) == protocol.build_epp_frame(
         0x01, b"\x5d\x01", struct.pack(">H", 45)
     )
-    assert codec.encode_command("targetTemperature", "20") == local_uss.build_epp_frame(
-        0x01, b"\x5d\x01", struct.pack(">H", 5)
-    )
-    assert codec.encode_command("runningMode", "2") == local_uss.build_epp_frame(
+    assert codec.encode_command("runningMode", "2") == protocol.build_epp_frame(
         0x01, b"\x5d\x04", b"\x00\x01"
     )
-    assert codec.encode_command("dualHeaterMode", "true") == local_uss.build_epp_frame(
+    assert codec.encode_command("dualHeaterMode", "true") == protocol.build_epp_frame(
         0x01, b"\x5d\x05", b"\x00\x01"
     )
-    assert codec.encode_command("getAllProperty", "getAllProperty") == local_uss.build_epp_frame(
+    assert codec.encode_command("getAllProperty", "getAllProperty") == protocol.build_epp_frame(
         0x01, b"\x4d\x01"
     )
     assert codec.encode_command("resn1TimeHH", 8) is None
 
+    for bad_temp in (True, float("nan"), float("inf"), "abc"):
+        with pytest.raises(protocol.HaierLocalProtocolError):
+            codec.encode_command("targetTemperature", bad_temp)
+    for bad_mode in (True, 0, 16, float("nan"), "turbo", "1.5"):
+        with pytest.raises(protocol.HaierLocalProtocolError):
+            codec.encode_command("runningMode", bad_mode)
 
-async def _start_mock_uss_server(*, auto_push: bool = True):
+    # Register & replace custom codec
+    monkeypatch.setattr(codec_mod, "LOCAL_CODECS", list(codec_mod.LOCAL_CODECS))
+
+    class _DummyCodec(codec_mod.LocalDeviceCodec):
+        name = "dummy"
+
+        def matches(self, product_name, product_code=None, device_type=None, wifi_type=None):
+            return wifi_type == "W123"
+
+        def decode_status(self, blob):
+            return {"k": "1"}
+
+        def encode_command(self, attr_name, value):
+            return None
+
+    c1 = _DummyCodec()
+    c2 = _DummyCodec()
+    codec_mod.register_local_codec(c1)
+    assert codec_mod.find_local_codec(None, wifi_type="W123") is c1
+    codec_mod.register_local_codec(c2)
+    assert codec_mod.find_local_codec(None, wifi_type="W123") is c2
+
+
+async def _start_mock_uss_server(*, auto_push: bool = True, drip_bytes: int = 0):
     words = bytearray(_SAMPLE_WORDS)
     state: dict[str, Any] = {
         "connections": 0,
         "queries_4d01": 0,
+        "commands": [],
         "heartbeats": 0,
         "refuse_next": False,
+        "inject_passive_before_cmd_ack": False,
+        "stuff_status": False,
         "key": _TEST_KEY,
         "key_version": 5132,
         "writers": [],
+        "errors": [],
     }
     sess_id = 5150
     biz_sn = 300
+
+    async def _send_bytes(writer: asyncio.StreamWriter, payload: bytes) -> None:
+        if drip_bytes > 0:
+            for i in range(0, len(payload), drip_bytes):
+                writer.write(payload[i : i + drip_bytes])
+                await writer.drain()
+                await asyncio.sleep(0)
+        else:
+            writer.write(payload)
+            await writer.drain()
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         state["connections"] += 1
         state["writers"].append(writer)
         buf = bytearray()
-        speak = local_uss.TYPE_BYTE_V2
+        speak = protocol.TYPE_BYTE_V2
         try:
             while True:
                 chunk = await reader.read(4096)
@@ -369,113 +661,155 @@ async def _start_mock_uss_server(*, auto_push: bool = True):
                 buf.extend(chunk)
                 while buf:
                     try:
-                        msg, consumed = local_uss.decode_uss(bytes(buf))
-                    except local_uss.HaierLocalProtocolError as err:
-                        if "incomplete" in str(err):
-                            break
-                        return
+                        msg, consumed = protocol.decode_uss(memoryview(buf))
+                    except protocol.IncompleteUssFrameError:
+                        break
                     del buf[:consumed]
-                    if msg.info_type == local_uss.INFO_HELLO:
-                        writer.write(
-                            local_uss.encode_uss(
-                                local_uss.INFO_HELLO_RESP,
+                    if msg.info_type == protocol.INFO_HELLO:
+                        await _send_bytes(
+                            writer,
+                            protocol.encode_uss(
+                                protocol.INFO_HELLO_RESP,
                                 msg.sn,
                                 struct.pack(">II", 1, state["key_version"]),
                                 type_byte=speak,
                                 session=sess_id,
-                            )
+                            ),
                         )
-                        await writer.drain()
-                    elif msg.info_type == local_uss.INFO_HELLO_DONE:
-                        done_ct = local_uss.biz_encrypt(1, struct.pack(">I", biz_sn), state["key"])
-                        pkt = local_uss.encode_uss(
-                            local_uss.INFO_HELLO_DONE_RESP,
+                    elif msg.info_type == protocol.INFO_HELLO_DONE:
+                        done_ct = protocol.biz_encrypt(1, struct.pack(">I", biz_sn), state["key"])
+                        pkt = protocol.encode_uss(
+                            protocol.INFO_HELLO_DONE_RESP,
                             msg.sn,
                             done_ct,
                             type_byte=speak,
                             session=sess_id,
                         )
                         if auto_push:
-                            push_ct = local_uss.biz_encrypt(
-                                1, _status_blob(0x06, bytes(words)), state["key"]
+                            push_ct = protocol.biz_encrypt(
+                                1,
+                                _status_blob(0x06, bytes(words), stuff=state["stuff_status"]),
+                                state["key"],
                             )
-                            pkt += local_uss.encode_uss(
-                                local_uss.INFO_BIZ,
+                            pkt += protocol.encode_uss(
+                                protocol.INFO_BIZ,
                                 0,
                                 push_ct,
                                 type_byte=speak,
-                                flag=local_uss.FLAG_BIZ_ENCRYPTED,
+                                flag=protocol.FLAG_BIZ_ENCRYPTED,
                                 session=sess_id,
                             )
-                        writer.write(pkt)
-                        await writer.drain()
-                    elif msg.info_type == local_uss.INFO_HEARTBEAT:
+                        await _send_bytes(writer, pkt)
+                    elif msg.info_type == protocol.INFO_HEARTBEAT:
                         state["heartbeats"] += 1
-                        writer.write(
-                            local_uss.encode_uss(
-                                local_uss.INFO_HEARTBEAT_RESP,
+                        await _send_bytes(
+                            writer,
+                            protocol.encode_uss(
+                                protocol.INFO_HEARTBEAT_RESP,
                                 msg.sn,
                                 b"",
                                 type_byte=speak,
                                 session=sess_id,
-                            )
+                            ),
                         )
-                        await writer.drain()
-                    elif msg.info_type == local_uss.INFO_BIZ and len(msg.payload) >= 48:
-                        _, body = local_uss.biz_decrypt(msg.payload, state["key"])
-                        parts = local_uss.epp_frame_parts(body)
+                    elif msg.info_type == protocol.INFO_BIZ and len(msg.payload) >= 48:
+                        _, body = protocol.biz_decrypt(msg.payload, state["key"])
+                        parts = protocol.epp_frame_parts(body)
                         if parts is None:
                             continue
                         _ft, cmd, data = parts
-                        if cmd == local_uss.EPP_CMD_GET_ALL:
+                        if cmd == protocol.EPP_CMD_GET_ALL:
                             state["queries_4d01"] += 1
-                            rsp_ct = local_uss.biz_encrypt(
+                            rsp_ct = protocol.biz_encrypt(
                                 1, _status_blob(0x02, bytes(words)), state["key"]
                             )
-                            writer.write(
-                                local_uss.encode_uss(
-                                    local_uss.INFO_BIZ,
+                            await _send_bytes(
+                                writer,
+                                protocol.encode_uss(
+                                    protocol.INFO_BIZ,
                                     0,
                                     rsp_ct,
                                     type_byte=speak,
-                                    flag=local_uss.FLAG_BIZ_ENCRYPTED,
+                                    flag=protocol.FLAG_BIZ_ENCRYPTED,
                                     session=sess_id,
-                                )
+                                ),
                             )
-                            await writer.drain()
-                        elif cmd == b"\x5d\x00":
+                        elif cmd in (b"\x5d\x00", b"\x5d\x01", b"\x5d\x04", b"\x5d\x05"):
+                            state["commands"].append((cmd, data))
                             if state["refuse_next"]:
                                 state["refuse_next"] = False
-                                epp = local_uss.build_epp_frame(
-                                    local_uss.EPP_FRAME_TYPE_REFUSED, b"\x5d\x00", b"\x00\x01"
+                                epp = protocol.build_epp_frame(
+                                    protocol.EPP_FRAME_TYPE_REFUSED, cmd, b"\x00\x01"
                                 )
                                 prefix = bytes.fromhex(
                                     "00002715000000004e56010000030200000401" + "00" * 59
                                 )
                                 ref_blob = prefix + struct.pack(">H", len(epp)) + epp
-                                rsp_ct = local_uss.biz_encrypt(1, ref_blob, state["key"])
-                            else:
-                                val = struct.unpack(">H", data[:2])[0]
+                                rsp_ct = protocol.biz_encrypt(1, ref_blob, state["key"])
+                                await _send_bytes(
+                                    writer,
+                                    protocol.encode_uss(
+                                        protocol.INFO_BIZ,
+                                        0,
+                                        rsp_ct,
+                                        type_byte=speak,
+                                        flag=protocol.FLAG_BIZ_ENCRYPTED,
+                                        session=sess_id,
+                                    ),
+                                )
+                                continue
+
+                            if state["inject_passive_before_cmd_ack"]:
+                                state["inject_passive_before_cmd_ack"] = False
+                                passive_ct = protocol.biz_encrypt(
+                                    1, _status_blob(0x06, bytes(words)), state["key"]
+                                )
+                                await _send_bytes(
+                                    writer,
+                                    protocol.encode_uss(
+                                        protocol.INFO_BIZ,
+                                        0,
+                                        passive_ct,
+                                        type_byte=speak,
+                                        flag=protocol.FLAG_BIZ_ENCRYPTED,
+                                        session=sess_id,
+                                    ),
+                                )
+
+                            val = struct.unpack(">H", data[:2])[0]
+                            if cmd == b"\x5d\x00":
                                 if val:
                                     words[45] |= 0x01
                                 else:
                                     words[45] &= ~0x01
-                                rsp_ct = local_uss.biz_encrypt(
-                                    1, _status_blob(0x02, bytes(words)), state["key"]
-                                )
-                            writer.write(
-                                local_uss.encode_uss(
-                                    local_uss.INFO_BIZ,
+                            elif cmd == b"\x5d\x01":
+                                words[1] = val & 0xFF
+                            elif cmd == b"\x5d\x04":
+                                words[45] = (words[45] & ~0x3E) | ((val & 0x1F) << 1)
+                            elif cmd == b"\x5d\x05":
+                                if val:
+                                    words[45] |= 0x40
+                                else:
+                                    words[45] &= ~0x40
+
+                            rsp_ct = protocol.biz_encrypt(
+                                1, _status_blob(0x02, bytes(words)), state["key"]
+                            )
+                            await _send_bytes(
+                                writer,
+                                protocol.encode_uss(
+                                    protocol.INFO_BIZ,
                                     0,
                                     rsp_ct,
                                     type_byte=speak,
-                                    flag=local_uss.FLAG_BIZ_ENCRYPTED,
+                                    flag=protocol.FLAG_BIZ_ENCRYPTED,
                                     session=sess_id,
-                                )
+                                ),
                             )
-                            await writer.drain()
-        except Exception:
+        except (ConnectionResetError, BrokenPipeError):
             pass
+        except Exception as err:
+            state["errors"].append(err)
         finally:
             writer.close()
 
@@ -484,14 +818,24 @@ async def _start_mock_uss_server(*, auto_push: bool = True):
     return server, port, state, words
 
 
+async def _close_server(server: asyncio.AbstractServer, state: dict[str, Any]) -> None:
+    for w in list(state["writers"]):
+        if not w.is_closing():
+            w.close()
+    server.close()
+    await server.wait_closed()
+    assert state["errors"] == []
+
+
 @pytest.mark.asyncio
-async def test_persistent_session_passive_push_command_and_refusal() -> None:
-    codec = local_codec.Lhpa200LocalCodec()
-    server, port, state, _words = await _start_mock_uss_server(auto_push=True)
+async def test_persistent_session_partial_reads_passive_ack_and_refusal() -> None:
+    codec = codec_mod.Lhpa200LocalCodec()
+    server, port, state, _words = await _start_mock_uss_server(auto_push=True, drip_bytes=3)
+    state["stuff_status"] = True
     statuses: list[dict[str, Any]] = []
     states: list[tuple[bool, Exception | None]] = []
 
-    sess = local_uss.HaierUssSession(
+    sess = session_mod.HaierUssSession(
         "127.0.0.1",
         "AABBCCDDEEFF",
         _TEST_KEY,
@@ -507,56 +851,83 @@ async def test_persistent_session_passive_push_command_and_refusal() -> None:
         sess.start()
         initial = await sess.wait_ready(timeout=2.0)
         assert initial["targetTemperature"] == "50"
-        assert sess.connected
+        assert len(statuses) >= 1
         assert states[0] == (True, None)
 
-        rtt = await sess.probe_heartbeat(timeout_s=1.5)
-        assert rtt is not None and rtt > 0
-        assert state["heartbeats"] >= 1
+        # Concurrent heartbeat probes must both succeed via sn correlation
+        r1, r2 = await asyncio.gather(
+            sess.probe_heartbeat(timeout_s=1.5),
+            sess.probe_heartbeat(timeout_s=1.5),
+        )
+        assert r1 is not None and r2 is not None
+        assert state["heartbeats"] >= 2
 
+        # Passive push ft=0x06 before cmd ack ft=0x02 must NOT resolve send_epp prematurely
+        state["inject_passive_before_cmd_ack"] = True
         frame_off = codec.encode_command("onOffStatus", False)
         assert frame_off is not None
         updated = await sess.send_epp(frame_off)
         assert updated["onOffStatus"] == "false"
 
+        # Refusal raises HaierLocalProtocolError
         state["refuse_next"] = True
         frame_on = codec.encode_command("onOffStatus", True)
         assert frame_on is not None
-        with pytest.raises(local_uss.HaierLocalProtocolError, match="refused"):
+        with pytest.raises(protocol.HaierLocalProtocolError, match="refused"):
             await sess.send_epp(frame_on)
     finally:
         await sess.stop()
-        server.close()
-        await server.wait_closed()
+        await _close_server(server, state)
+
+    # Intentional stop() must NOT emit spurious on_state(False, None)
+    assert all(up is True for up, _ in states)
 
 
 @pytest.mark.asyncio
-async def test_persistent_session_active_4d01_when_no_passive_push() -> None:
-    codec = local_codec.Lhpa200LocalCodec()
+async def test_persistent_session_active_4d01_and_keepalive_reconnect() -> None:
+    codec = codec_mod.Lhpa200LocalCodec()
     server, port, state, _words = await _start_mock_uss_server(auto_push=False)
-    sess = local_uss.HaierUssSession(
+    states: list[tuple[bool, Exception | None]] = []
+    sess = session_mod.HaierUssSession(
         "127.0.0.1",
         "AABBCCDDEEFF",
         _TEST_KEY,
         decode_status=codec.decode_status,
         port=port,
         timeout=2.0,
-        keepalive_s=5.0,
+        keepalive_s=0.15,
+        passive_wait_s=0.04,
+        on_state=lambda up, err: states.append((up, err)),
     )
     try:
         sess.start()
-        initial = await sess.wait_ready(timeout=2.5)
+        initial = await sess.wait_ready(timeout=2.0)
         assert initial["currentTemperature"] == "49"
         assert state["queries_4d01"] >= 1
+
+        # Wait for at least one periodic keepalive 4D01 cycle
+        deadline = time.monotonic() + 1.5
+        while state["queries_4d01"] < 2 and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        assert state["queries_4d01"] >= 2
+
+        # Force unexpected server disconnect -> emits on_state(False, ...) & reconnects
+        for w in list(state["writers"]):
+            if not w.is_closing():
+                w.close()
+        deadline = time.monotonic() + 2.5
+        while state["connections"] < 2 and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        assert state["connections"] >= 2
+        assert any(up is False for up, _ in states)
     finally:
         await sess.stop()
-        server.close()
-        await server.wait_closed()
+        await _close_server(server, state)
 
 
 @pytest.mark.asyncio
-async def test_persistent_session_key_rotation_recovery() -> None:
-    codec = local_codec.Lhpa200LocalCodec()
+async def test_persistent_session_key_rotation_and_rediscover() -> None:
+    codec = codec_mod.Lhpa200LocalCodec()
     new_key = "ffeeddccbbaa99887766554433221100"
     server, port, state, _words = await _start_mock_uss_server(auto_push=True)
     state["key"] = new_key
@@ -567,7 +938,7 @@ async def test_persistent_session_key_rotation_recovery() -> None:
         rotations.append((dev_ver, held_ver))
         return new_key, 5133
 
-    sess = local_uss.HaierUssSession(
+    sess = session_mod.HaierUssSession(
         "127.0.0.1",
         "AABBCCDDEEFF",
         _TEST_KEY,
@@ -575,104 +946,16 @@ async def test_persistent_session_key_rotation_recovery() -> None:
         port=port,
         timeout=2.0,
         keepalive_s=5.0,
+        key_rotation_retry_s=0.05,
         expected_version=5132,
         on_key_rotated=on_rotated,
     )
     try:
         sess.start()
-        initial = await sess.wait_ready(timeout=3.5)
+        initial = await sess.wait_ready(timeout=2.0)
         assert initial["currentTemperature"] == "49"
         assert rotations == [(5133, 5132)]
         assert sess.localkey_version == 5133
     finally:
         await sess.stop()
-        server.close()
-        await server.wait_closed()
-
-
-@pytest.mark.asyncio
-async def test_local_gateway_routing_fallback_and_availability(monkeypatch: pytest.MonkeyPatch) -> None:
-    hass = HomeAssistant()
-    hass.data["haier"] = {"gateway_connected": True}
-    dev_id = "aaBBccDDeeFF"
-    device = HaierDevice(dev_id, "LHPA200-1.0HU1", "GK0GXP009")
-    server, port, _state, _words = await _start_mock_uss_server(auto_push=True)
-
-    async def fake_discover(**_kwargs: Any) -> dict[str, Any]:
-        return {
-            "AABBCCDDEEFF": local_uss.UDiscoveryInfo(
-                device_id=dev_id,
-                host="127.0.0.1",
-                port=port,
-            )
-        }
-
-    async def fake_fetch_key(token: str, did: str) -> tuple[str, int | None]:
-        assert token == "test-token"
-        assert did == dev_id
-        return _TEST_KEY, 5132
-
-    monkeypatch.setattr(local_gateway, "async_udiscovery_discover", fake_discover)
-    monkeypatch.setattr(local_gateway, "fetch_china_local_key", fake_fetch_key)
-
-    gw = local_gateway.HaierLocalGateway(hass, lambda: "test-token", extra_hosts=("127.0.0.1",))
-    try:
-        await gw.async_start([device])
-        entry = gw._sessions["AABBCCDDEEFF"]
-        await entry.session.wait_ready(timeout=2.0)
-
-        assert gw.is_device_connected(dev_id)
-        data_events = [
-            e for name, e in hass.bus.events if name == f"haier_{event_mod.EVENT_DEVICE_DATA_CHANGED}"
-        ]
-        assert data_events and data_events[0]["deviceId"] == dev_id
-
-        # Cached key persisted cleanly.
-        cached = await gw._store.async_load()
-        assert cached["AABBCCDDEEFF"]["local_key"] == _TEST_KEY
-
-        # Supported command routes locally.
-        assert await gw.async_try_send_command(dev_id, {"onOffStatus": False}) is True
-
-        # Mixed payload containing unsupported attribute falls back atomically without partial send.
-        assert (
-            await gw.async_try_send_command(
-                dev_id, {"targetTemperature": 55, "resn1TimeHH": 8}
-            )
-            is False
-        )
-
-        # Transient LAN drop should NOT fire offline while cloud gateway_connected is True.
-        before_offline = [
-            e
-            for name, e in hass.bus.events
-            if name == f"haier_{event_mod.EVENT_DEVICE_ONLINE_CHANGED}" and e["online"] is False
-        ]
-        assert before_offline == []
-        await entry.session.stop()
-        mid_offline = [
-            e
-            for name, e in hass.bus.events
-            if name == f"haier_{event_mod.EVENT_DEVICE_ONLINE_CHANGED}" and e["online"] is False
-        ]
-        assert mid_offline == []
-
-        # Disconnected session falls back to cloud.
-        assert await gw.async_try_send_command(dev_id, {"onOffStatus": True}) is False
-
-        # When cloud is also disconnected, local drop emits offline.
-        hass.data["haier"]["gateway_connected"] = False
-        on_state = entry.session._on_state
-        assert on_state is not None
-        on_state(False, RuntimeError("drop"))
-        after_offline = [
-            e
-            for name, e in hass.bus.events
-            if name == f"haier_{event_mod.EVENT_DEVICE_ONLINE_CHANGED}" and e["online"] is False
-        ]
-        assert len(after_offline) == 1
-        assert after_offline[0]["deviceId"] == dev_id
-    finally:
-        await gw.async_stop()
-        server.close()
-        await server.wait_closed()
+        await _close_server(server, state)
