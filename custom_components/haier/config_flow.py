@@ -1,4 +1,6 @@
+import ipaddress
 import logging
+import re
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -28,6 +30,7 @@ from .core.config import (
     AccountConfig,
     DeviceFilterConfig,
     EntityFilterConfig,
+    LocalControlConfig,
     PreferencesConfig,
 )
 from .haier import (
@@ -51,6 +54,35 @@ APP_SOURCE_OPTIONS = {
     APP_SOURCE_WXAPP: '微信小程序',
     APP_SOURCE_APP: 'App',
 }
+
+_HOSTNAME_RE = re.compile(
+    r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$"
+)
+_HOST_SPLIT_RE = re.compile(r"[\s,;，；、]+")
+
+
+def _parse_local_hosts(raw: str) -> list[str]:
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for token in _HOST_SPLIT_RE.split(text):
+        if not token:
+            continue
+        try:
+            normalized = str(ipaddress.IPv4Address(token))
+        except ValueError:
+            if not _HOSTNAME_RE.match(token):
+                raise ValueError(f"invalid host: {token}")
+            last_label = token.rstrip(".").rsplit(".", 1)[-1]
+            if last_label.isdigit():
+                raise ValueError(f"invalid host: {token}")
+            normalized = token.lower()
+        if normalized not in seen:
+            seen.add(normalized)
+            out.append(normalized)
+    return out
 
 
 @dataclass(frozen=True)
@@ -368,7 +400,7 @@ class OptionsFlowHandler(LoginFlowMixin, config_entries.OptionsFlow):
         """
         return self.async_show_menu(
             step_id="init",
-            menu_options=['account', 'device', 'entity_device_selector', 'preferences']
+            menu_options=['account', 'device', 'entity_device_selector', 'local_control', 'preferences']
         )
 
     async def async_step_account( self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
@@ -433,6 +465,42 @@ class OptionsFlowHandler(LoginFlowMixin, config_entries.OptionsFlow):
             return result
 
         return await self._async_save_account_authentication(result)
+
+    async def async_step_local_control(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """局域网本地控制设置（实验性）。"""
+        cfg = LocalControlConfig(self.hass, self.config_entry)
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            try:
+                hosts = _parse_local_hosts(user_input.get('hosts', ''))
+            except ValueError:
+                errors['hosts'] = 'invalid_host'
+            else:
+                new_enabled = bool(user_input.get('enabled', False))
+                if new_enabled != cfg.enabled or hosts != cfg.hosts:
+                    cfg.enabled = new_enabled
+                    cfg.hosts = hosts
+                    cfg.save()
+
+                return self.async_create_entry(title='', data={})
+
+        default_hosts = user_input.get('hosts', '') if user_input is not None else ', '.join(cfg.hosts)
+        default_enabled = (
+            bool(user_input.get('enabled', False)) if user_input is not None else cfg.enabled
+        )
+        return self.async_show_form(
+            step_id="local_control",
+            data_schema=vol.Schema(
+                {
+                    vol.Required('enabled', default=default_enabled): bool,
+                    vol.Optional('hosts', description={'suggested_value': default_hosts}): str,
+                }
+            ),
+            errors=errors,
+        )
 
     async def async_step_preferences(
         self, user_input: dict[str, Any] | None = None
