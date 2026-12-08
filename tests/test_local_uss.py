@@ -400,34 +400,39 @@ def test_china_gateway_auth_and_devlocalkey_parsing() -> None:
         key_client._decode_mqtt_packet(bad_varint)
 
 
-def _create_ephemeral_tls_pair(tmp_dir: Path) -> tuple[ssl.SSLContext, ssl.SSLContext]:
+def _create_ephemeral_tls_pair(
+    tmp_dir: Path, *, cn: str = "localhost", with_san: bool = True
+) -> tuple[ssl.SSLContext, ssl.SSLContext]:
     cert_path = tmp_dir / "cert.pem"
     key_path = tmp_dir / "key.pem"
+    cmd = [
+        "openssl",
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        str(key_path),
+        "-out",
+        str(cert_path),
+        "-days",
+        "1",
+        "-subj",
+        f"/CN={cn}",
+    ]
+    if with_san:
+        cmd.extend(["-addext", f"subjectAltName=DNS:{cn},IP:127.0.0.1"])
     subprocess.run(
-        [
-            "openssl",
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-keyout",
-            str(key_path),
-            "-out",
-            str(cert_path),
-            "-days",
-            "1",
-            "-subj",
-            "/CN=localhost",
-            "-addext",
-            "subjectAltName=DNS:localhost,IP:127.0.0.1",
-        ],
+        cmd,
         check=True,
         capture_output=True,
     )
     srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     srv_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
     cli_ctx = ssl.create_default_context(cafile=str(cert_path))
+    cli_ctx.check_hostname = False
+    cli_ctx.verify_mode = ssl.CERT_REQUIRED
     return srv_ctx, cli_ctx
 
 
@@ -438,7 +443,7 @@ async def test_fetch_china_local_key_tls_mqtt_loopback(monkeypatch: pytest.Monke
 
     real_ctx = key_client._china_gateway_ssl_context()
     assert real_ctx.verify_mode == ssl.CERT_REQUIRED
-    assert real_ctx.check_hostname is True
+    assert real_ctx.check_hostname is False
 
     with tempfile.TemporaryDirectory() as tmp:
         srv_ctx, cli_ctx = _create_ephemeral_tls_pair(Path(tmp))
@@ -542,11 +547,94 @@ async def test_fetch_china_local_key_tls_mqtt_loopback(monkeypatch: pytest.Monke
                 await key_client.fetch_china_local_key(
                     "tok-1", "AABBCCDDEEFF", host="127.0.0.1", port=port, sni="localhost"
                 )
+
+            with pytest.raises(protocol.HaierLocalProtocolError, match="hostname mismatch"):
+                await key_client.fetch_china_local_key(
+                    "tok-1", "AABBCCDDEEFF", host="127.0.0.1", port=port, sni="wrong.haier.net"
+                )
         finally:
             for w in writers:
                 w.close()
             server.close()
             await server.wait_closed()
+
+    # Legacy CN-only cert (no SAN, matching gw.haier.net) succeeds via _verify_gateway_peer_hostname
+    with tempfile.TemporaryDirectory() as tmp_cn:
+        cn_srv_ctx, cn_cli_ctx = _create_ephemeral_tls_pair(
+            Path(tmp_cn), cn="gw.haier.net", with_san=False
+        )
+        cn_writers: list[asyncio.StreamWriter] = []
+
+        async def handle_cn_mqtt(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            cn_writers.append(writer)
+            buf = bytearray()
+            sub_sent = False
+            try:
+                while True:
+                    chunk = await reader.read(4096)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    while True:
+                        decoded = key_client._decode_mqtt_packet(buf)
+                        if decoded is None:
+                            break
+                        ptype, _flags, pkt = decoded
+                        if ptype == 1:
+                            writer.write(b"\x20\x02\x00\x00")
+                            await writer.drain()
+                        elif ptype == 8:
+                            writer.write(b"\x90\x03\x00\x01\x00")
+                            await writer.drain()
+                        elif ptype == 3 and not sub_sent:
+                            sub_sent = True
+                            tlen = struct.unpack_from(">H", pkt, 0)[0]
+                            up_topic = pkt[2 : 2 + tlen].decode("utf-8")
+                            down_topic = up_topic.replace("/Up", "/Down")
+                            outer = json.dumps(
+                                {
+                                    "type": "devLocalkey",
+                                    "data": base64.b64encode(
+                                        json.dumps({"key": _TEST_KEY, "vers": 5134, "errNo": 0}).encode("utf-8")
+                                    ).decode("ascii"),
+                                }
+                            ).encode("utf-8")
+                            pub_body = key_client._mqtt_field(down_topic) + outer
+                            writer.write(b"\x30" + key_client._mqtt_encode_len(len(pub_body)) + pub_body)
+                            await writer.drain()
+                        elif ptype == 14:
+                            return
+            finally:
+                writer.close()
+
+        cn_server = await asyncio.start_server(handle_cn_mqtt, "127.0.0.1", 0, ssl=cn_srv_ctx)
+        cn_port = cn_server.sockets[0].getsockname()[1]
+        try:
+            key, vers = await key_client.fetch_china_local_key(
+                "tok-1",
+                "AABBCCDDEEFF",
+                host="127.0.0.1",
+                port=cn_port,
+                sni="gw.haier.net",
+                timeout=3.0,
+                ssl_ctx=cn_cli_ctx,
+            )
+            assert key == _TEST_KEY and vers == 5134
+            with pytest.raises(protocol.HaierLocalProtocolError, match="hostname mismatch"):
+                await key_client.fetch_china_local_key(
+                    "tok-1",
+                    "AABBCCDDEEFF",
+                    host="127.0.0.1",
+                    port=cn_port,
+                    sni="other.haier.net",
+                    timeout=3.0,
+                    ssl_ctx=cn_cli_ctx,
+                )
+        finally:
+            for w in cn_writers:
+                w.close()
+            cn_server.close()
+            await cn_server.wait_closed()
 
 
 def test_lhpa200_codec_decode_encode_and_registry(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -897,6 +985,7 @@ async def test_persistent_session_active_4d01_and_keepalive_reconnect() -> None:
         timeout=2.0,
         keepalive_s=0.15,
         passive_wait_s=0.04,
+        transient_retry_s=0.03,
         on_state=lambda up, err: states.append((up, err)),
     )
     try:
@@ -911,14 +1000,29 @@ async def test_persistent_session_active_4d01_and_keepalive_reconnect() -> None:
             await asyncio.sleep(0.02)
         assert state["queries_4d01"] >= 2
 
-        # Force unexpected server disconnect -> emits on_state(False, ...) & reconnects
+        # Single transient server drop reconnects silently WITHOUT emitting False
         for w in list(state["writers"]):
             if not w.is_closing():
                 w.close()
         deadline = time.monotonic() + 2.5
         while state["connections"] < 2 and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
+        while not sess.connected and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
         assert state["connections"] >= 2
+        assert sess.connected
+        assert all(up is True for up, _ in states)
+
+        # Repeated transient drops (>2 within 30s) escalate and emit on_state(False, ...)
+        for target_conns in (3, 4):
+            for w in list(state["writers"]):
+                if not w.is_closing():
+                    w.close()
+            deadline = time.monotonic() + 2.5
+            while (
+                state["connections"] < target_conns or not sess.connected
+            ) and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
         assert any(up is False for up, _ in states)
     finally:
         await sess.stop()
@@ -965,6 +1069,28 @@ async def test_persistent_session_key_rotation_and_rediscover() -> None:
 async def test_resource_efficiency_slots_cipher_fast_discovery_and_keepalive_hb() -> None:
     codec = codec_mod.Lhpa200LocalCodec()
     assert not hasattr(codec, "__dict__")
+
+    # Default keepalive is 9.0s (safe margin under module ~17s INFO_BIZ watchdog)
+    default_sess = session_mod.HaierUssSession(
+        "127.0.0.1",
+        "AABBCCDDEEFF",
+        _TEST_KEY,
+        decode_status=codec.decode_status,
+    )
+    assert default_sess.keepalive_s == 9.0
+
+    # decode_uss releases temporary memoryview on incomplete frame so bytearray remains resizable
+    partial_buf = bytearray(b"\x00\x00\xea\x60")
+    try:
+        protocol.decode_uss(partial_buf)
+    except protocol.IncompleteUssFrameError as caught_incomplete:
+        saved_exc = caught_incomplete
+    partial_buf.extend(b"\x00" * 16)
+    assert saved_exc is not None and len(partial_buf) == 20
+
+    # build_epp_frame zero-copy checksum matches explicit computation when payload contains 0xFF
+    epp_with_ff = protocol.build_epp_frame(protocol.EPP_FRAME_TYPE_CTRL, b"\x5d\x09", b"\xff\x01\xff")
+    assert epp_with_ff.endswith(bytes([(13 + 0x5D + 0x09 + 0x01 + 0xFF + 0x01 + 0xFF + 2 * 0x55) & 0xFF]))
 
     sess = session_mod.HaierUssSession(
         "127.0.0.1",

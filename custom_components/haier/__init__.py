@@ -45,6 +45,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         'cancel_token_updater': None,
         'gateway_task': None,
         'gateway_connected': False,
+        'cloud_gateway': None,
         'cloud_device_online': {},
         'local_gateway': None,
         'local_gateway_task': None,
@@ -80,6 +81,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         active_devices = [d for d in devices if d.id in filter_targets]
 
     gateway = HaierDeviceGateway(hass, client, account_cfg.token, account_cfg.client_id)
+    hass.data[DOMAIN]['cloud_gateway'] = gateway
     local_cfg = LocalControlConfig(hass, entry)
     local_gateway = None
     if local_cfg.enabled:

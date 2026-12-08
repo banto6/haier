@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import hmac
 import secrets
 import struct
 
@@ -131,27 +132,32 @@ def encode_uss(
 
 def decode_uss(buf: bytes | bytearray | memoryview) -> tuple[UssMessage, int]:
     """Decode one uSS message from *buf*, returning ``(message, bytes_consumed)``."""
-    mv = buf if isinstance(buf, memoryview) else memoryview(buf)
-    if len(mv) < _HDR_LEN:
-        raise IncompleteUssFrameError("incomplete uSS frame")
-    info_code, length, type_byte, flag, sn, _code2, session = _HDR_STRUCT.unpack_from(mv, 0)
-    if length < 0x0A or not (USS_CODE_BASE <= info_code <= USS_CODE_BASE + 0xFF):
-        raise HaierLocalProtocolError(f"invalid uSS header: code=0x{info_code:x} len={length}")
-    total = 6 + length
-    if total > MAX_USS_BUF:
-        raise HaierLocalProtocolError(f"uSS frame length {total} exceeds buffer limit")
-    if len(mv) < total:
-        raise IncompleteUssFrameError("incomplete uSS frame body")
-    msg = UssMessage(
-        info_type=info_code - USS_CODE_BASE,
-        info_code=info_code,
-        type_byte=type_byte,
-        flag=flag,
-        sn=sn,
-        session=session,
-        payload=bytes(mv[_HDR_LEN:total]),
-    )
-    return msg, total
+    own_mv = not isinstance(buf, memoryview)
+    mv = memoryview(buf) if own_mv else buf
+    try:
+        if len(mv) < _HDR_LEN:
+            raise IncompleteUssFrameError("incomplete uSS frame")
+        info_code, length, type_byte, flag, sn, _code2, session = _HDR_STRUCT.unpack_from(mv, 0)
+        if length < 0x0A or not (USS_CODE_BASE <= info_code <= USS_CODE_BASE + 0xFF):
+            raise HaierLocalProtocolError(f"invalid uSS header: code=0x{info_code:x} len={length}")
+        total = 6 + length
+        if total > MAX_USS_BUF:
+            raise HaierLocalProtocolError(f"uSS frame length {total} exceeds buffer limit")
+        if len(mv) < total:
+            raise IncompleteUssFrameError("incomplete uSS frame body")
+        msg = UssMessage(
+            info_type=info_code - USS_CODE_BASE,
+            info_code=info_code,
+            type_byte=type_byte,
+            flag=flag,
+            sn=sn,
+            session=session,
+            payload=bytes(mv[_HDR_LEN:total]),
+        )
+        return msg, total
+    finally:
+        if own_mv:
+            mv.release()
 
 
 def hello_frame(device_id: str, *, sn: int = 1) -> bytes:
@@ -225,18 +231,32 @@ def biz_decrypt(
     if n < 48:
         raise LocalKeyAuthError("uSS biz ciphertext too short")
     aes = cipher if cipher is not None else uss_aes_cipher(local_key)
-    ct_view = memoryview(ciphertext)[:n] if n != len(ciphertext) else ciphertext
-    pt = _aes_cbc(aes, ct_view, decrypt=True)
-    mv = memoryview(pt)
-    rawlen, sn = _BIZ_HDR_STRUCT.unpack_from(mv, 0)
-    datalen = rawlen - 0x28
-    if not 0x28 < rawlen <= min(len(ciphertext) - 2, 0xE028) or 0x2A + datalen > len(pt):
-        raise LocalKeyAuthError(
-            f"uSS biz decrypt bad rawlen={rawlen} (payload={len(ciphertext)}B); check localKey"
-        )
-    if hashlib.md5(mv[0x26 : 0x26 + datalen + 4]).digest() != mv[6:22]:
-        raise LocalKeyAuthError("uSS biz MD5 integrity check failed; wrong or stale localKey")
-    return sn, pt[0x2A : 0x2A + datalen]
+    ct_mv: memoryview | None = None
+    pt_mv: memoryview | None = None
+    try:
+        if n != len(ciphertext):
+            ct_mv = memoryview(ciphertext)[:n]
+            pt = _aes_cbc(aes, ct_mv, decrypt=True)
+        else:
+            pt = _aes_cbc(aes, ciphertext, decrypt=True)
+        pt_mv = memoryview(pt)
+        rawlen, sn = _BIZ_HDR_STRUCT.unpack_from(pt_mv, 0)
+        datalen = rawlen - 0x28
+        if not 0x28 < rawlen <= min(len(ciphertext) - 2, 0xE028) or 0x2A + datalen > len(pt):
+            raise LocalKeyAuthError(
+                f"uSS biz decrypt bad rawlen={rawlen} (payload={len(ciphertext)}B); check localKey"
+            )
+        if not hmac.compare_digest(
+            hashlib.md5(pt_mv[0x26 : 0x26 + datalen + 4]).digest(),
+            pt_mv[6:22],
+        ):
+            raise LocalKeyAuthError("uSS biz MD5 integrity check failed; wrong or stale localKey")
+        return sn, pt[0x2A : 0x2A + datalen]
+    finally:
+        if pt_mv is not None:
+            pt_mv.release()
+        if ct_mv is not None:
+            ct_mv.release()
 
 
 def biz_encrypt(
@@ -287,13 +307,15 @@ def build_epp_frame(frame_type: int, cmd: bytes, data: bytes = b"") -> bytes:
     out[2] = body_len
     out[9] = frame_type & 0xFF
     out[10:12] = cmd
+    end = 12 + data_len
     if data_len:
-        out[12 : 12 + data_len] = data
-    body = bytes(out[2 : 12 + data_len])
-    checksum = sum(body)
-    if 0xFF in body:
-        checksum += 0x55 * body.count(0xFF)
-    out[12 + data_len] = checksum & 0xFF
+        out[12:end] = data
+    with memoryview(out)[2:end] as body_mv:
+        checksum = sum(body_mv)
+    ff_count = out.count(b"\xff", 2, end)
+    if ff_count:
+        checksum += 0x55 * ff_count
+    out[end] = checksum & 0xFF
     return bytes(out)
 
 
@@ -324,7 +346,8 @@ def read_epp_field(data: bytes, start_word: int, start_bit: int, length: int) ->
     end = 2 * high
     if low < 1 or end > len(data):
         return None
-    raw = int.from_bytes(memoryview(data)[2 * (low - 1) : end], "big")
+    with memoryview(data) as mv:
+        raw = int.from_bytes(mv[2 * (low - 1) : end], "big")
     return (raw >> (start_bit % 16)) & ((1 << length) - 1)
 
 

@@ -1,5 +1,6 @@
 import logging
 from abc import ABC, abstractmethod
+import weakref
 
 from homeassistant.const import Platform
 from homeassistant.core import callback
@@ -15,6 +16,27 @@ from .core.event import listen_event, fire_event
 
 _LOGGER = logging.getLogger(__name__)
 _MISSING = object()
+_DEVICE_INFO_CACHE: weakref.WeakKeyDictionary[HaierDevice, DeviceInfo] = weakref.WeakKeyDictionary()
+
+
+def _get_device_info(device: HaierDevice) -> DeviceInfo:
+    try:
+        info = _DEVICE_INFO_CACHE.get(device)
+    except TypeError:
+        info = None
+    if info is None:
+        info = DeviceInfo(
+            identifiers={(DOMAIN, device.id.lower())},
+            name=device.name,
+            manufacturer='海尔',
+            model=device.product_name,
+            serial_number=device.id,
+        )
+        try:
+            _DEVICE_INFO_CACHE[device] = info
+        except TypeError:
+            pass
+    return info
 
 
 class HaierAbstractEntity(Entity, ABC):
@@ -28,13 +50,7 @@ class HaierAbstractEntity(Entity, ABC):
         self.entity_id = '{}.{}'.format(attribute.platform, slugify(self._attr_unique_id))
         self._attr_should_poll = False
 
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, device.id.lower())},
-            name=device.name,
-            manufacturer='海尔',
-            model=device.product_name,
-            serial_number=device.id,
-        )
+        self._attr_device_info = _get_device_info(device)
 
         self._attr_name = attribute.display_name
         for key, value in attribute.options.items():

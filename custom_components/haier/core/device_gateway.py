@@ -42,6 +42,35 @@ class HaierDeviceGateway:
         self._session = async_get_clientsession(hass)
         self._ws = None
         self._ag_client_id = self._client_id
+        self._last_cloud_attrs: dict[str, dict] = {}
+
+    def invalidate_device_cache(self, device_id: str | None = None) -> None:
+        cache = getattr(self, '_last_cloud_attrs', None)
+        if cache is None:
+            return
+        if device_id is None:
+            cache.clear()
+        else:
+            cache.pop(device_id, None)
+
+    def _diff_cloud_attributes(self, device_id: str, attributes: dict, *, reset: bool = False) -> dict | None:
+        cache = getattr(self, '_last_cloud_attrs', None)
+        if cache is None:
+            cache = {}
+            self._last_cloud_attrs = cache
+        prev = None if reset else cache.get(device_id)
+        if not prev:
+            cache[device_id] = dict(attributes)
+            return attributes
+        delta = {
+            k: v
+            for k, v in attributes.items()
+            if k not in prev or type(prev[k]) is not type(v) or prev[k] != v
+        }
+        if not delta:
+            return None
+        prev.update(delta)
+        return delta
 
     async def connect(self, target_devices: List[HaierDevice]):
         """
@@ -109,6 +138,7 @@ class HaierDeviceGateway:
             for cancel in cancels:
                 cancel()
             self._ws = None
+            self.invalidate_device_cache()
             domain_data = self._hass.data.get(DOMAIN)
             if domain_data is not None:
                 domain_data.get('cloud_device_online', {}).clear()
@@ -163,6 +193,11 @@ class HaierDeviceGateway:
         if local_gw is not None and local_gw.is_device_connected(device_id):
             live_keys = local_gw.get_live_attributes(device_id)
             if live_keys:
+                cache = getattr(self, '_last_cloud_attrs', None)
+                if cache is not None and device_id in cache:
+                    cached = cache[device_id]
+                    for k in live_keys:
+                        cached.pop(k, None)
                 attributes = {k: v for k, v in attributes.items() if k not in live_keys}
                 if not attributes:
                     return None
@@ -197,9 +232,12 @@ class HaierDeviceGateway:
             filtered = self._filter_local_attributes(device.id, snapshot_data)
             if filtered is None:
                 return
+            payload = self._diff_cloud_attributes(device.id, filtered, reset=True)
+            if payload is None:
+                return
             fire_event(self._hass, EVENT_DEVICE_DATA_CHANGED, {
                 'deviceId': device.id,
-                'attributes': filtered,
+                'attributes': payload,
                 'source': 'cloud',
                 'local_filtered': True,
             })
@@ -253,6 +291,8 @@ class HaierDeviceGateway:
                 prev = cloud_online.get(device_id)
                 cloud_online[device_id] = online
                 _LOGGER.info('Device %s is %s', device_id, 'Online' if online else 'Offline')
+                if prev is not online:
+                    self.invalidate_device_cache(device_id)
                 if prev is online or ignore_offline:
                     continue
                 if not online and local_gw is not None and local_gw.is_device_connected(device_id):
@@ -311,9 +351,12 @@ class HaierDeviceGateway:
         filtered = self._filter_local_attributes(deviceId, attributes)
         if filtered is None:
             return
+        delta = self._diff_cloud_attributes(deviceId, filtered)
+        if delta is None:
+            return
         fire_event(self._hass, EVENT_DEVICE_DATA_CHANGED, {
             'deviceId': deviceId,
-            'attributes': filtered,
+            'attributes': delta,
             'source': 'cloud',
             'local_filtered': True,
         })

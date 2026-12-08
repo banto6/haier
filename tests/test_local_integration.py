@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 from pathlib import Path
 import struct
 import sys
 import time
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
+import zlib
 
 import pytest
 
@@ -21,7 +24,7 @@ if str(_REPO_ROOT) not in sys.path:
 from homeassistant import loader  # noqa: E402
 from homeassistant.config_entries import ConfigEntries, ConfigEntry  # noqa: E402
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform  # noqa: E402
-from homeassistant.core import HomeAssistant, ServiceCall  # noqa: E402
+from homeassistant.core import HomeAssistant, ServiceCall, callback  # noqa: E402
 from homeassistant.exceptions import HomeAssistantError  # noqa: E402
 
 import custom_components.haier as haier_init  # noqa: E402
@@ -400,15 +403,20 @@ async def test_local_gateway_partial_fallback_cooldown_and_zombie_prevention(
         assert key_calls == 2
 
         # When cloud_device_online[dev_id] is False (even though gateway_connected is True),
-        # real LAN disconnect must emit online=False (no zombie entity!)
+        # real LAN outage must emit online=False (no zombie entity!)
         hass.data[DOMAIN]["cloud_device_online"][dev_id] = False
+        server.close()
         for w in list(state["writers"]):
             if not w.is_closing():
                 w.close()
+        await server.wait_closed()
         deadline = time.monotonic() + 2.0
-        while gw.is_device_connected(dev_id) and time.monotonic() < deadline:
+        while not any(
+            t.endswith(EVENT_DEVICE_ONLINE_CHANGED) and d["online"] is False
+            for t, d in events
+        ) and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
-        await hass.async_block_till_done()
+            await hass.async_block_till_done()
 
         offline_ev = [
             d
@@ -419,12 +427,23 @@ async def test_local_gateway_partial_fallback_cooldown_and_zombie_prevention(
 
         # Second instance loads from cache without hitting cloud fetch_key
         await gw.async_stop()
-        gw2 = HaierLocalGateway(hass, lambda: "tok-1")
-        monkeypatch.setattr(gw_mod, "async_udiscovery_discover", lambda **_kw: asyncio.sleep(0, {}))
-        await gw2.async_start([device])
-        await gw2._sessions["AABBCCDDEEFF"].session.wait_ready(timeout=2.0)
-        assert key_calls == 2
-        await gw2.async_stop()
+        server2, port2, state2 = await _start_mock_uss_server()
+        try:
+            async def fake_discover2(**_kwargs: Any) -> dict[str, Any]:
+                return {"AABBCCDDEEFF": UDiscoveryInfo(device_id=dev_id, host="127.0.0.1", port=port2)}
+
+            gw2 = HaierLocalGateway(hass, lambda: "tok-1")
+            monkeypatch.setattr(gw_mod, "async_udiscovery_discover", fake_discover2)
+            await gw2.async_start([device])
+            await gw2._sessions["AABBCCDDEEFF"].session.wait_ready(timeout=2.0)
+            assert key_calls == 2
+            await gw2.async_stop()
+        finally:
+            for w2 in list(state2["writers"]):
+                if not w2.is_closing():
+                    w2.close()
+            server2.close()
+            await server2.wait_closed()
     finally:
         unsub1()
         unsub2()
@@ -662,9 +681,14 @@ async def test_resource_efficiency_delta_suppression_entity_footprint_and_noop_c
         gw._sessions_by_raw_id[dev.id] = gw._sessions["DEVCASE"]
 
         data_events: list[dict[str, Any]] = []
+
+        @callback
+        def _on_data_event(e: Any) -> None:
+            data_events.append(dict(e.data))
+
         unsub = hass.bus.async_listen(
             f"{DOMAIN}_{EVENT_DEVICE_DATA_CHANGED}",
-            lambda e: data_events.append(dict(e.data)),
+            _on_data_event,
         )
         try:
             full = {
@@ -691,7 +715,7 @@ async def test_resource_efficiency_delta_suppression_entity_footprint_and_noop_c
         finally:
             unsub()
 
-        # 3. Single-key entity stores ONLY its own key and skips duplicate state writes
+        # 3. Single-key entity stores ONLY its own key, shares DeviceInfo, and skips duplicate writes
         hass.data[DOMAIN] = {
             "ignore_device_offline": False,
             "gateway_connected": True,
@@ -700,6 +724,10 @@ async def test_resource_efficiency_delta_suppression_entity_footprint_and_noop_c
         sw_attr = HaierAttribute("onOffStatus", "开关机", Platform.SWITCH)
         sw = HaierSwitch(dev, sw_attr)
         sw.hass = hass
+        temp_sensor = HaierSensor(
+            dev, HaierAttribute("currentTemperature", "当前温度", Platform.SENSOR)
+        )
+        assert sw._attr_device_info is temp_sensor._attr_device_info
         write_count = 0
         orig_write = sw.async_write_ha_state
 
@@ -737,15 +765,60 @@ async def test_resource_efficiency_delta_suppression_entity_footprint_and_noop_c
         assert sw._attributes_data == {"onOffStatus": "true"}
         assert write_count == 1
 
-        # 4. DeviceGateway pre-filters live local keys and skips empty cloud snapshots
-        gw._sessions["DEVCASE"].session._connected = True
-        gw._sessions["DEVCASE"].session._attr_keys = frozenset({"onOffStatus"})
+        # 4. DeviceGateway pre-filters live local keys and suppresses duplicate cloud pushes
         cloud_gw = HaierDeviceGateway.__new__(HaierDeviceGateway)
         cloud_gw._hass = hass
+        cloud_gw._last_cloud_attrs = {}
+        hass.data[DOMAIN]["cloud_gateway"] = cloud_gw
+        gw._sessions["DEVCASE"].session._connected = True
+        gw._sessions["DEVCASE"].session._attr_keys = frozenset({"onOffStatus"})
         assert cloud_gw._filter_local_attributes("DevCase", {"onOffStatus": "false"}) is None
         assert cloud_gw._filter_local_attributes(
             "DevCase", {"onOffStatus": "false", "resn1TimeHH": 8}
         ) == {"resn1TimeHH": 8}
+
+        cloud_events: list[dict[str, Any]] = []
+
+        @callback
+        def _on_cloud_event(e: Any) -> None:
+            if e.data.get("source") == "cloud":
+                cloud_events.append(dict(e.data))
+
+        unsub_cloud = hass.bus.async_listen(
+            f"{DOMAIN}_{EVENT_DEVICE_DATA_CHANGED}",
+            _on_cloud_event,
+        )
+        try:
+            def _dm_payload(attrs_dict: dict[str, Any]) -> dict[str, Any]:
+                body = json.dumps(
+                    {"attributes": [{"name": k, "value": v} for k, v in attrs_dict.items()]}
+                ).encode("utf-8")
+                gz = zlib.compress(body, wbits=16 + zlib.MAX_WBITS)
+                return {"dev": "DevCase", "args": base64.b64encode(gz).decode("ascii")}
+
+            await cloud_gw._process_digital_model(_dm_payload({"onOffStatus": "false", "resn1TimeHH": 8}))
+            await cloud_gw._process_digital_model(_dm_payload({"onOffStatus": "false", "resn1TimeHH": 8}))
+            await cloud_gw._process_digital_model(
+                _dm_payload({"onOffStatus": "false", "resn1TimeHH": 8, "resn1TimeMM": 30})
+            )
+            # Local disconnect invalidates cloud cache -> next push emits full non-local baseline again
+            gw._sessions["DEVCASE"].session._connected = False
+            gw._on_session_state("DEVCASE", False, None)
+            await cloud_gw._process_digital_model(
+                _dm_payload({"onOffStatus": "false", "resn1TimeHH": 8, "resn1TimeMM": 30})
+            )
+            await hass.async_block_till_done()
+
+            assert len(cloud_events) == 3
+            assert cloud_events[0]["attributes"] == {"resn1TimeHH": 8}
+            assert cloud_events[1]["attributes"] == {"resn1TimeMM": 30}
+            assert cloud_events[2]["attributes"] == {
+                "onOffStatus": "false",
+                "resn1TimeHH": 8,
+                "resn1TimeMM": 30,
+            }
+        finally:
+            unsub_cloud()
 
         await gw.async_stop()
         assert gw._sessions == {} and gw._sessions_by_raw_id == {} and gw._key_cache == {}

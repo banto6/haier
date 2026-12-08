@@ -85,11 +85,23 @@ async def _read_uss_until(
             raise HaierLocalProtocolError("uSS receive buffer exceeded limit")
 
 
-def _enable_tcp_nodelay(writer: asyncio.StreamWriter) -> None:
+def _configure_tcp_socket(writer: asyncio.StreamWriter) -> None:
+    """Enable TCP_NODELAY and SO_KEEPALIVE independently on *writer*'s socket."""
     sock = writer.get_extra_info("socket")
-    if sock is not None:
-        with contextlib.suppress(OSError, AttributeError):
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    if sock is None:
+        return
+    with contextlib.suppress(OSError, AttributeError):
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    with contextlib.suppress(OSError, AttributeError):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+
+
+def _is_transient_peer_drop(err: Exception | None) -> bool:
+    if err is None or isinstance(err, LocalKeyAuthError):
+        return False
+    if isinstance(err, (ConnectionResetError, BrokenPipeError, EOFError, TimeoutError)):
+        return True
+    return "peer closed connection" in str(err).lower()
 
 
 def _consume_future_exception(fut: asyncio.Future[Any]) -> None:
@@ -110,6 +122,7 @@ class HaierUssSession:
         "keepalive_s",
         "_passive_wait_s",
         "_key_rotation_retry_s",
+        "_transient_retry_s",
         "expected_version",
         "_decode_status",
         "_decode_epp",
@@ -156,9 +169,10 @@ class HaierUssSession:
         decode_epp: Callable[[int, bytes, bytes], dict[str, Any] | None] | None = None,
         port: int = USS_PORT,
         timeout: float = 4.0,
-        keepalive_s: float = 12.0,
+        keepalive_s: float = 9.0,
         passive_wait_s: float = 0.5,
         key_rotation_retry_s: float = 1.0,
+        transient_retry_s: float = 0.2,
         expected_version: int | None = None,
         on_status: Callable[[dict[str, Any], int], None] | None = None,
         on_state: Callable[[bool, Exception | None], None] | None = None,
@@ -182,6 +196,7 @@ class HaierUssSession:
         self.keepalive_s = max(0.1, float(keepalive_s))
         self._passive_wait_s = max(0.01, float(passive_wait_s))
         self._key_rotation_retry_s = max(0.01, float(key_rotation_retry_s))
+        self._transient_retry_s = max(0.01, float(transient_retry_s))
         self.expected_version = expected_version
         self._decode_status = decode_status
         if decode_epp is not None:
@@ -291,6 +306,10 @@ class HaierUssSession:
             self._on_rtt = None
             self._on_key_rotated = None
             self._on_rediscover = None
+
+    async def request_reconnect(self) -> None:
+        """Close the active socket so the supervisor reconnects promptly."""
+        await self._close_writer()
 
     async def wait_ready(self, timeout: float = 3.0) -> dict[str, Any]:
         """Wait for initial appliance status frame on this persistent session."""
@@ -457,10 +476,12 @@ class HaierUssSession:
                 await self.probe_heartbeat(timeout_s=min(self.timeout, 1.5))
 
             ka_tick = 0
+            next_sleep = self.keepalive_s
             while not self._stopped and self._writer is not None:
-                await asyncio.sleep(self.keepalive_s)
+                await asyncio.sleep(next_sleep)
                 if self._stopped or self._writer is None:
                     break
+                cycle_t0 = self._clock()
                 ka_tick += 1
                 # 4D01 refreshes all attributes and resets the module's ~17s INFO_BIZ watchdog.
                 # Skip only if a user command already holds _cmd_lock (which also resets the watchdog).
@@ -481,6 +502,8 @@ class HaierUssSession:
                 if (not ok_4d01 and hb_rtt is None) or stale:
                     await self._close_writer()
                     break
+                elapsed = max(0.0, self._clock() - cycle_t0)
+                next_sleep = max(min(0.1, self.keepalive_s), self.keepalive_s - elapsed)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -565,9 +588,13 @@ class HaierUssSession:
         if not res or not res[0]:
             return False
         new_key, new_ver = res
-        self.local_key = str(new_key)
+        new_key_str = str(new_key).strip()
+        if not new_key_str:
+            return False
+        changed = new_key_str != self._local_key or new_ver != self.expected_version
+        self.local_key = new_key_str
         self.expected_version = new_ver
-        return True
+        return changed
 
     async def _try_rediscover(self) -> None:
         if self._stopped or self._on_rediscover is None:
@@ -588,10 +615,14 @@ class HaierUssSession:
     async def _supervisor(self) -> None:
         backoff = 1.0
         connect_failures = 0
+        transient_drops = 0
+        connected_at = 0.0
+        had_silent_retry = False
         try:
             while not self._stopped:
                 err_out: Exception | None = None
                 was_up = False
+                silent_retry = False
                 try:
                     if not self._resolved_did:
                         uinfo = await async_udiscovery_query(self.host, timeout=min(self.timeout, 2.0))
@@ -608,7 +639,7 @@ class HaierUssSession:
                     reader, writer = await asyncio.wait_for(
                         asyncio.open_connection(self.host, self.port), timeout=self.timeout
                     )
-                    _enable_tcp_nodelay(writer)
+                    _configure_tcp_socket(writer)
                     buf = bytearray()
                     self._writer = writer
 
@@ -640,6 +671,8 @@ class HaierUssSession:
                     self._last_error = None
                     backoff = 1.0
                     connect_failures = 0
+                    connected_at = self._clock()
+                    had_silent_retry = False
                     self._connected = True
                     was_up = True
                     self._emit_state(True, None)
@@ -663,11 +696,32 @@ class HaierUssSession:
                     self._connected = False
                     self._fail_waiters(err_out or HaierLocalProtocolError("haier uSS session disconnected"))
                     await self._close_writer()
-                    if was_up and not self._stopped:
+                    self._session_id = 0
+                    self._speak = TYPE_BYTE_V2
+                    self._biz_sn = 0
+                    self._op_counter = 1
+                    self._hb_sn = 3
+                    if was_up and not self._stopped and _is_transient_peer_drop(err_out):
+                        if self._clock() - connected_at >= 30.0:
+                            transient_drops = 0
+                        transient_drops += 1
+                        if transient_drops <= 2:
+                            silent_retry = True
+                            had_silent_retry = True
+                            _LOGGER.debug(
+                                "Haier uSS %s: transient peer disconnect (%s); reconnecting immediately",
+                                self.host,
+                                err_out,
+                            )
+                    if not silent_retry and (was_up or had_silent_retry) and not self._stopped:
+                        had_silent_retry = False
                         self._emit_state(False, err_out)
 
                 if self._stopped:
                     break
+                if silent_retry:
+                    await asyncio.sleep(self._transient_retry_s)
+                    continue
 
                 is_key_err = isinstance(err_out, LocalKeyAuthError)
                 if is_key_err and err_out is not None and await self._try_refresh_rotated_key(err_out):

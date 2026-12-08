@@ -347,6 +347,9 @@ class HaierLocalGateway:
             return
         entry.last_published_attrs.clear()
         domain_data = self._hass.data.get(DOMAIN)
+        cloud_gw = domain_data.get("cloud_gateway") if domain_data is not None else None
+        if cloud_gw is not None and hasattr(cloud_gw, "invalidate_device_cache"):
+            cloud_gw.invalidate_device_cache(entry.device_id)
         cloud_up = bool(domain_data.get("gateway_connected")) if domain_data is not None else False
         cloud_dev_online = (
             domain_data.get("cloud_device_online", {}).get(entry.device_id)

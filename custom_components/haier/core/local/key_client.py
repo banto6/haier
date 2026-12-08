@@ -25,6 +25,7 @@ CHINA_PACKAGE = "com.haier.uhome.uplus"
 _GATEWAY_SALT = b"haier_sdk"
 _ZERO_IV = b"\x00" * 16
 _MAX_MQTT_BUF = 65536
+_U16_STRUCT = struct.Struct(">H")
 
 # Trust anchor for Haier's China uSDK MQTT gateway (gw.haier.net).
 _CHINA_GW_CA_PEM = """-----BEGIN CERTIFICATE-----
@@ -47,10 +48,12 @@ B0EuvUqKTc8+eqe/1SDk2RoOQR67Y4PeH60=
 
 def _mqtt_field(text: str) -> bytes:
     raw = text.encode("utf-8")
-    return struct.pack(">H", len(raw)) + raw
+    return _U16_STRUCT.pack(len(raw)) + raw
 
 
 def _mqtt_encode_len(n: int) -> bytes:
+    if n < 128:
+        return bytes((n,))
     out = bytearray()
     while True:
         digit = n % 128
@@ -123,12 +126,37 @@ def parse_localkey_response(payload: bytes | str) -> tuple[str | None, int | Non
 
 def _china_gateway_ssl_context() -> ssl.SSLContext:
     ctx = ssl.create_default_context(cadata=_CHINA_GW_CA_PEM)
-    ctx.check_hostname = True
+    # Keep pinned CA verification while handling CN-only legacy certs via _verify_gateway_peer_hostname.
+    ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_REQUIRED
     ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
     with contextlib.suppress(ssl.SSLError):
         ctx.set_ciphers("DEFAULT@SECLEVEL=0")
     return ctx
+
+
+def _verify_gateway_peer_hostname(writer: asyncio.StreamWriter, expected_host: str) -> None:
+    """Verify gateway peer certificate SAN DNS/IP or legacy CN matches *expected_host*."""
+    ssl_obj = writer.get_extra_info("ssl_object")
+    if ssl_obj is None:
+        return
+    cert = ssl_obj.getpeercert()
+    if not isinstance(cert, dict):
+        raise HaierLocalProtocolError("gateway certificate details unavailable")
+    want = str(expected_host or "").strip().lower()
+    if not want:
+        return
+    sans = cert.get("subjectAltName") or ()
+    if sans:
+        for kind, val in sans:
+            if kind in ("DNS", "IP Address") and str(val).strip().lower() == want:
+                return
+        raise HaierLocalProtocolError("gateway certificate hostname mismatch")
+    for rdn in cert.get("subject") or ():
+        for k, v in rdn:
+            if k == "commonName" and str(v).strip().lower() == want:
+                return
+    raise HaierLocalProtocolError("gateway certificate hostname mismatch")
 
 
 async def _get_china_gateway_ssl_context() -> ssl.SSLContext:
@@ -181,10 +209,18 @@ async def _open_gateway_connection(
             break
         attempt_timeout = rem if idx == len(hosts) - 1 else min(rem, max(0.5, rem * 0.6))
         try:
-            return await asyncio.wait_for(
+            reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(target, port, ssl=ssl_ctx, server_hostname=sni),
                 timeout=attempt_timeout,
             )
+            try:
+                _verify_gateway_peer_hostname(writer, sni)
+            except Exception:
+                writer.close()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(writer.wait_closed(), timeout=0.5)
+                raise
+            return reader, writer
         except (OSError, TimeoutError) as err:
             last_err = err
     if isinstance(last_err, TimeoutError):
@@ -239,7 +275,7 @@ async def fetch_china_local_key(
 
         sub_topic = f"Client/{cid}/Business/Down"
         pub_topic = f"Client/{cid}/Business/Up"
-        sub_body = struct.pack(">H", 1) + _mqtt_field(sub_topic) + b"\x00"
+        sub_body = _U16_STRUCT.pack(1) + _mqtt_field(sub_topic) + b"\x00"
         writer.write(b"\x82" + _mqtt_encode_len(len(sub_body)) + sub_body)
         await asyncio.wait_for(writer.drain(), timeout=_remaining())
 
@@ -253,7 +289,7 @@ async def fetch_china_local_key(
                 if pkt_type == 9:
                     if len(pkt) < 3:
                         raise HaierLocalProtocolError("truncated gateway SUBACK packet")
-                    (pid,) = struct.unpack_from(">H", pkt, 0)
+                    (pid,) = _U16_STRUCT.unpack_from(pkt, 0)
                     if pid == 1:
                         if pkt[2] == 0x80:
                             raise HaierLocalProtocolError("gateway SUBACK rejected subscription")
@@ -267,7 +303,7 @@ async def fetch_china_local_key(
                     qos = (flags >> 1) & 3
                     if qos == 3:
                         raise HaierLocalProtocolError("invalid MQTT PUBLISH QoS=3")
-                    tlen = struct.unpack_from(">H", pkt, 0)[0]
+                    tlen = _U16_STRUCT.unpack_from(pkt, 0)[0]
                     offset = 2 + tlen + (2 if qos > 0 else 0)
                     if offset > len(pkt):
                         raise HaierLocalProtocolError("truncated MQTT PUBLISH packet")
