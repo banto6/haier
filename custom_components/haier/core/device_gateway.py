@@ -27,6 +27,8 @@ FORCE_REFRESH_PRODUCT_NAMES = [
 
 
 def random_str(length: int = 32) -> str:
+    if length == 32:
+        return f'{random.getrandbits(128):032x}'
     return ''.join(random.choice('abcdef1234567890') for _ in range(length))
 
 
@@ -63,10 +65,12 @@ class HaierDeviceGateway:
 
         agClientId = self._client_id
         cancels = []
+        was_connected = False
         try:
             params = {'token': self._token, 'agClientId': agClientId}
             async with self._session.ws_connect(f'{server}/userag', params=params) as ws:
                 _LOGGER.debug('device gateway connected')
+                was_connected = True
                 self._ws = ws
                 self._set_connected(True)
 
@@ -102,13 +106,15 @@ class HaierDeviceGateway:
                     else:
                         _LOGGER.warning("收到未知类型的消息: {}".format(msg.type))
         finally:
-            self._ws = None
-            if DOMAIN in self._hass.data:
-                self._hass.data[DOMAIN].get('cloud_device_online', {}).clear()
-            self._set_connected(False)
-            fire_event(self._hass, EVENT_GATEWAY_DISCONNECTED, {})
             for cancel in cancels:
                 cancel()
+            self._ws = None
+            domain_data = self._hass.data.get(DOMAIN)
+            if domain_data is not None:
+                domain_data.get('cloud_device_online', {}).clear()
+            self._set_connected(False)
+            if was_connected:
+                fire_event(self._hass, EVENT_GATEWAY_DISCONNECTED, {})
 
     def _set_connected(self, connected: bool) -> None:
         """
@@ -149,9 +155,27 @@ class HaierDeviceGateway:
 
         return async_track_time_interval(self._hass, task, timedelta(seconds=60))
 
+    def _filter_local_attributes(self, device_id: str, attributes: dict) -> dict | None:
+        if not attributes:
+            return None
+        domain_data = self._hass.data.get(DOMAIN)
+        local_gw = domain_data.get('local_gateway') if domain_data is not None else None
+        if local_gw is not None and local_gw.is_device_connected(device_id):
+            live_keys = local_gw.get_live_attributes(device_id)
+            if live_keys:
+                attributes = {k: v for k, v in attributes.items() if k not in live_keys}
+                if not attributes:
+                    return None
+        return attributes
+
     async def _init_devices(self, target_devices: List[HaierDevice]):
         device_online_statues = await self._client.get_devices_online_status()
-        cloud_online = self._hass.data.get(DOMAIN, {}).setdefault('cloud_device_online', {})
+        domain_data = self._hass.data.get(DOMAIN)
+        cloud_online = (
+            domain_data.setdefault('cloud_device_online', {})
+            if domain_data is not None
+            else {}
+        )
 
         for device in target_devices:
             is_online = device_online_statues.get(device.id) is not False
@@ -170,10 +194,14 @@ class HaierDeviceGateway:
             _LOGGER.debug("Fetching snapshot data for device: %s", device.id)
 
             snapshot_data = await self._client.get_device_snapshot_data(device.id)
+            filtered = self._filter_local_attributes(device.id, snapshot_data)
+            if filtered is None:
+                return
             fire_event(self._hass, EVENT_DEVICE_DATA_CHANGED, {
                 'deviceId': device.id,
-                'attributes': snapshot_data,
+                'attributes': filtered,
                 'source': 'cloud',
+                'local_filtered': True,
             })
 
         async def _fetch_snapshot_safely(device):
@@ -187,7 +215,8 @@ class HaierDeviceGateway:
     async def _parse_message(self, msg):
         msg = json.loads(msg)
         if msg['topic'] != 'GenMsgDown':
-            _LOGGER.debug('Received websocket data: ' + json.dumps(msg))
+            if _LOGGER.isEnabledFor(logging.DEBUG):
+                _LOGGER.debug('Received websocket data: %s', json.dumps(msg))
             return
 
         # {
@@ -211,18 +240,31 @@ class HaierDeviceGateway:
 
         # 设备在线/离线监听
         if msg['content']['businType'] in ('DevOfflineNotify', 'DevOnlineNotify'):
-            cloud_online = self._hass.data.get(DOMAIN, {}).setdefault('cloud_device_online', {})
+            domain_data = self._hass.data.get(DOMAIN)
+            cloud_online = (
+                domain_data.setdefault('cloud_device_online', {})
+                if domain_data is not None
+                else {}
+            )
+            local_gw = domain_data.get('local_gateway') if domain_data is not None else None
+            ignore_offline = bool(domain_data.get('ignore_device_offline')) if domain_data is not None else False
+            online = msg['content']['businType'] == 'DevOnlineNotify'
             for device_id in data['devs']:
-                online = msg['content']['businType'] == 'DevOnlineNotify'
+                prev = cloud_online.get(device_id)
                 cloud_online[device_id] = online
+                _LOGGER.info('Device %s is %s', device_id, 'Online' if online else 'Offline')
+                if prev is online or ignore_offline:
+                    continue
+                if not online and local_gw is not None and local_gw.is_device_connected(device_id):
+                    continue
                 fire_event(self._hass, EVENT_DEVICE_ONLINE_CHANGED, {
                     'deviceId': device_id,
                     'online': online
                 })
-                _LOGGER.info('Device %s is %s', device_id, 'Online' if online else 'Offline')
             return
 
-        _LOGGER.debug('Received websocket data: ' + json.dumps(msg))
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            _LOGGER.debug('Received websocket data: %s', json.dumps(msg))
 
     async def _process_digital_model(self, data):
         # {
@@ -230,8 +272,7 @@ class HaierDeviceGateway:
         #     "dev": "deviceId.."
         # }
         deviceId = data['dev']
-        data = zlib.decompress(base64.b64decode(data['args']), 16 + zlib.MAX_WBITS)
-        data = json.loads(data.decode('utf-8'))
+        data = json.loads(zlib.decompress(base64.b64decode(data['args']), 16 + zlib.MAX_WBITS))
 
         # {
         #     "alarms": [],
@@ -267,10 +308,14 @@ class HaierDeviceGateway:
 
             attributes[attribute['name']] = attribute['value']
 
+        filtered = self._filter_local_attributes(deviceId, attributes)
+        if filtered is None:
+            return
         fire_event(self._hass, EVENT_DEVICE_DATA_CHANGED, {
             'deviceId': deviceId,
-            'attributes': attributes,
+            'attributes': filtered,
             'source': 'cloud',
+            'local_filtered': True,
         })
 
     async def async_send_command(self, device_id: str, attributes: dict) -> bool:

@@ -72,26 +72,43 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     await hass.config_entries.async_forward_entry_setups(entry, SUPPORTED_PLATFORMS)
 
     # 实体完成注册后再启动网关，避免初始快照事件无人监听。
+    filter_cfg = DeviceFilterConfig(hass, entry)
+    filter_targets = set(filter_cfg.target_devices)
+    if filter_cfg.filter_type == FILTER_TYPE_EXCLUDE:
+        active_devices = [d for d in devices if d.id not in filter_targets]
+    else:
+        active_devices = [d for d in devices if d.id in filter_targets]
+
     gateway = HaierDeviceGateway(hass, client, account_cfg.token, account_cfg.client_id)
     local_cfg = LocalControlConfig(hass, entry)
     local_gateway = None
     if local_cfg.enabled:
-        active_devices = [
-            device for device in devices
-            if not DeviceFilterConfig.is_skip(hass, entry, device.id)
-        ]
         local_gateway = HaierLocalGateway(
             hass,
-            lambda: AccountConfig(hass, entry).token,
+            lambda: (entry.data.get('account') or {}).get('token', ''),
             local_cfg.hosts,
         )
         hass.data[DOMAIN]['local_gateway'] = local_gateway
-        hass.data[DOMAIN]['local_gateway_task'] = hass.async_create_background_task(
+        local_task = hass.async_create_background_task(
             local_gateway.async_start(active_devices),
             'haier-local-gateway'
         )
+        hass.data[DOMAIN]['local_gateway_task'] = local_task
+
+        def _clear_local_task(_done_task: asyncio.Task) -> None:
+            domain_data = hass.data.get(DOMAIN)
+            if domain_data is not None and domain_data.get('local_gateway_task') is _done_task:
+                domain_data['local_gateway_task'] = None
+
+        local_task.add_done_callback(_clear_local_task)
 
         async def _async_stop_local(_event: Event) -> None:
+            domain_data = hass.data.get(DOMAIN)
+            running_task = domain_data.get('local_gateway_task') if domain_data is not None else None
+            if running_task is not None and not running_task.done():
+                running_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+                    await asyncio.wait_for(running_task, timeout=5.0)
             await local_gateway.async_stop()
 
         entry.async_on_unload(
@@ -132,7 +149,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         hass, EVENT_DEVICE_CONTROL, _handle_device_control
     )
     hass.data[DOMAIN]['gateway_task'] = hass.async_create_background_task(
-        gateway.connect(devices),
+        gateway.connect(active_devices),
         'haier-gateway'
     )
 
@@ -257,39 +274,41 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
     if not await hass.config_entries.async_unload_platforms(entry, SUPPORTED_PLATFORMS):
         return False
 
-    # 停止token更新
-    if hass.data[DOMAIN]['cancel_token_updater']:
-        hass.data[DOMAIN]['cancel_token_updater']()
-        _LOGGER.info('token updater stopped')
+    domain_data = hass.data.get(DOMAIN, {})
+    try:
+        # 停止token更新
+        if domain_data.get('cancel_token_updater'):
+            domain_data['cancel_token_updater']()
+            _LOGGER.info('token updater stopped')
 
-    # 停止统一控制分发监听
-    if hass.data[DOMAIN].get('cancel_control_listener'):
-        hass.data[DOMAIN]['cancel_control_listener']()
+        # 停止统一控制分发监听
+        if domain_data.get('cancel_control_listener'):
+            domain_data['cancel_control_listener']()
 
-    # 停止局域网本地会话（先等待启动任务取消完成，再关闭活跃 TCP 会话）
-    local_task = hass.data[DOMAIN].get('local_gateway_task')
-    if local_task is not None:
-        local_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError, TimeoutError):
-            await asyncio.wait_for(local_task, timeout=5.0)
-    if hass.data[DOMAIN].get('local_gateway'):
-        await hass.data[DOMAIN]['local_gateway'].async_stop()
-        _LOGGER.info('local gateway stopped')
+        # 停止局域网本地会话（先等待启动任务取消完成，再关闭活跃 TCP 会话）
+        local_task = domain_data.get('local_gateway_task')
+        if local_task is not None:
+            local_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+                await asyncio.wait_for(local_task, timeout=5.0)
+        if domain_data.get('local_gateway'):
+            await domain_data['local_gateway'].async_stop()
+            _LOGGER.info('local gateway stopped')
 
-    # 断开网关并等待清理完成，避免重载时旧任务覆盖新条目的连接状态
-    gateway_task = hass.data[DOMAIN].get('gateway_task')
-    if gateway_task is not None:
-        gateway_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError, TimeoutError):
-            await asyncio.wait_for(gateway_task, timeout=5.0)
-        _LOGGER.info('gateway task cancelled')
+        # 断开网关并等待清理完成，避免重载时旧任务覆盖新条目的连接状态
+        gateway_task = domain_data.get('gateway_task')
+        if gateway_task is not None:
+            gateway_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+                await asyncio.wait_for(gateway_task, timeout=5.0)
+            _LOGGER.info('gateway task cancelled')
+    finally:
+        async_unload_services(hass)
 
-    async_unload_services(hass)
+        # 刷新节流是按 entry 记的，条目卸载后这条记录没有意义了
+        _OAUTH_REFRESHED_AT.pop(entry.entry_id, None)
 
-    # 刷新节流是按 entry 记的，条目卸载后这条记录没有意义了
-    _OAUTH_REFRESHED_AT.pop(entry.entry_id, None)
-
-    del hass.data[DOMAIN]
+        hass.data.pop(DOMAIN, None)
 
     return True
 

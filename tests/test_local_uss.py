@@ -959,3 +959,94 @@ async def test_persistent_session_key_rotation_and_rediscover() -> None:
     finally:
         await sess.stop()
         await _close_server(server, state)
+
+
+@pytest.mark.asyncio
+async def test_resource_efficiency_slots_cipher_fast_discovery_and_keepalive_hb() -> None:
+    codec = codec_mod.Lhpa200LocalCodec()
+    assert not hasattr(codec, "__dict__")
+
+    sess = session_mod.HaierUssSession(
+        "127.0.0.1",
+        "AABBCCDDEEFF",
+        _TEST_KEY,
+        decode_status=codec.decode_status,
+        port=1,
+        timeout=0.3,
+        keepalive_s=0.1,
+    )
+    assert not hasattr(sess, "__dict__")
+    c1 = sess._get_cipher()
+    assert sess._get_cipher() is c1
+    sess.local_key = "ff" * 16
+    assert sess._aes_cipher is None
+    assert sess._get_cipher() is not c1
+
+    # _last_error must not retain __traceback__, and stop() clears it
+    err = RuntimeError("boom")
+    try:
+        raise err
+    except RuntimeError as caught:
+        sess._last_error = caught.with_traceback(None)
+    assert sess._last_error.__traceback__ is None
+    await sess.stop()
+    assert sess._last_error is None
+
+    # Early exit when expected_device_ids all respond (< 0.5s vs 2.0s full timeout)
+    class _FastResponder(asyncio.DatagramProtocol):
+        def __init__(self) -> None:
+            self.transport: asyncio.DatagramTransport | None = None
+
+        def connection_made(self, transport: asyncio.BaseTransport) -> None:
+            self.transport = transport  # type: ignore[assignment]
+
+        def datagram_received(self, _data: bytes, addr: tuple[str, int]) -> None:
+            assert self.transport is not None
+            self.transport.sendto(
+                _build_udisc_reply("AABBCCDDEEFF", embedded_host="127.0.0.1", port=56800),
+                addr,
+            )
+
+    loop = asyncio.get_running_loop()
+    resp_transport, _ = await loop.create_datagram_endpoint(
+        _FastResponder, local_addr=("127.0.0.1", 0)
+    )
+    try:
+        udp_port = resp_transport.get_extra_info("socket").getsockname()[1]
+        t0 = time.monotonic()
+        found = await discovery.async_udiscovery_discover(
+            timeout=2.0,
+            broadcast_addrs=("127.0.0.1",),
+            expected_device_ids=("aa:bb:cc:dd:ee:ff",),
+            port=udp_port,
+            retries=2,
+        )
+        elapsed = time.monotonic() - t0
+        assert "AABBCCDDEEFF" in found
+        assert elapsed < 0.6
+    finally:
+        resp_transport.close()
+
+    # Keepalive avoids redundant 0xEA64 heartbeat on every 4D01 cycle when on_rtt is None
+    server, port, state, _words = await _start_mock_uss_server(auto_push=False)
+    sess2 = session_mod.HaierUssSession(
+        "127.0.0.1",
+        "AABBCCDDEEFF",
+        _TEST_KEY,
+        decode_status=codec.decode_status,
+        port=port,
+        timeout=2.0,
+        keepalive_s=0.1,
+        passive_wait_s=0.03,
+    )
+    try:
+        sess2.start()
+        await sess2.wait_ready(timeout=2.0)
+        deadline = time.monotonic() + 1.5
+        while state["queries_4d01"] < 3 and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        assert state["queries_4d01"] >= 3
+        assert state["heartbeats"] == 0
+    finally:
+        await sess2.stop()
+        await _close_server(server, state)

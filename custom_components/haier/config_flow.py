@@ -58,12 +58,18 @@ APP_SOURCE_OPTIONS = {
 _HOSTNAME_RE = re.compile(
     r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$"
 )
+_HOST_SPLIT_RE = re.compile(r"[\s,;，；、]+")
 
 
 def _parse_local_hosts(raw: str) -> list[str]:
-    tokens = [tok.strip() for tok in re.split(r"[\s,;，；、]+", str(raw or "").strip()) if tok.strip()]
-    seen: list[str] = []
-    for token in tokens:
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for token in _HOST_SPLIT_RE.split(text):
+        if not token:
+            continue
         try:
             normalized = str(ipaddress.IPv4Address(token))
         except ValueError:
@@ -74,8 +80,9 @@ def _parse_local_hosts(raw: str) -> list[str]:
                 raise ValueError(f"invalid host: {token}")
             normalized = token.lower()
         if normalized not in seen:
-            seen.append(normalized)
-    return seen
+            seen.add(normalized)
+            out.append(normalized)
+    return out
 
 
 @dataclass(frozen=True)
@@ -472,9 +479,11 @@ class OptionsFlowHandler(LoginFlowMixin, config_entries.OptionsFlow):
             except ValueError:
                 errors['hosts'] = 'invalid_host'
             else:
-                cfg.enabled = bool(user_input.get('enabled', False))
-                cfg.hosts = hosts
-                cfg.save()
+                new_enabled = bool(user_input.get('enabled', False))
+                if new_enabled != cfg.enabled or hosts != cfg.hosts:
+                    cfg.enabled = new_enabled
+                    cfg.hosts = hosts
+                    cfg.save()
 
                 return self.async_create_entry(title='', data={})
 

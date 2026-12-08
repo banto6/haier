@@ -12,6 +12,8 @@ import struct
 import time
 from typing import Any
 
+from cryptography.hazmat.primitives.ciphers import Cipher
+
 from .discovery import async_udiscovery_query
 from .protocol import (
     EPP_CMD_GET_ALL,
@@ -43,12 +45,16 @@ from .protocol import (
     encode_uss,
     epp_frame_parts,
     hello_frame,
+    normalize_device_id,
     normalize_device_id_str,
     parse_hello_resp,
+    uss_aes_cipher,
 )
 
 _LOGGER = logging.getLogger(__name__)
 _REDISCOVER_THRESHOLD = 3
+_U32_STRUCT = struct.Struct(">I")
+_EPP_GET_ALL_FRAME = build_epp_frame(EPP_FRAME_TYPE_CTRL, EPP_CMD_GET_ALL)
 
 
 async def _read_uss_until(
@@ -62,7 +68,7 @@ async def _read_uss_until(
     while True:
         while buf:
             try:
-                msg, consumed = decode_uss(memoryview(buf))
+                msg, consumed = decode_uss(buf)
             except IncompleteUssFrameError:
                 break
             del buf[:consumed]
@@ -95,6 +101,51 @@ def _consume_future_exception(fut: asyncio.Future[Any]) -> None:
 class HaierUssSession:
     """Persistent Haier uSS v2 TCP 56800 session with passive push, 4D01 keepalive, and 0xEA64 RTT probe."""
 
+    __slots__ = (
+        "host",
+        "port",
+        "_local_key",
+        "_aes_cipher",
+        "timeout",
+        "keepalive_s",
+        "_passive_wait_s",
+        "_key_rotation_retry_s",
+        "expected_version",
+        "_decode_status",
+        "_decode_epp",
+        "_on_status",
+        "_on_state",
+        "_on_rtt",
+        "_on_key_rotated",
+        "_on_rediscover",
+        "_clock",
+        "_resolved_did",
+        "_did_bytes",
+        "_stopped",
+        "_connected",
+        "_attrs",
+        "_attr_keys",
+        "_localkey_version",
+        "_last_rtt_ms",
+        "_last_error",
+        "_writer",
+        "_task",
+        "_ka_task",
+        "_ready_ev",
+        "_send_lock",
+        "_cmd_lock",
+        "_hb_lock",
+        "_cmd_fut",
+        "_hb_pending",
+        "_biz_waiters",
+        "_session_id",
+        "_speak",
+        "_biz_sn",
+        "_op_counter",
+        "_hb_sn",
+        "_last_rx_at",
+    )
+
     def __init__(
         self,
         host: str,
@@ -102,6 +153,7 @@ class HaierUssSession:
         local_key: str,
         *,
         decode_status: Callable[[bytes], dict[str, Any] | None],
+        decode_epp: Callable[[int, bytes, bytes], dict[str, Any] | None] | None = None,
         port: int = USS_PORT,
         timeout: float = 4.0,
         keepalive_s: float = 12.0,
@@ -124,13 +176,19 @@ class HaierUssSession:
     ) -> None:
         self.host = host.strip()
         self.port = int(port)
-        self.local_key = local_key
+        self._local_key = local_key
+        self._aes_cipher: Cipher | None = None
         self.timeout = max(0.3, float(timeout))
         self.keepalive_s = max(0.1, float(keepalive_s))
         self._passive_wait_s = max(0.01, float(passive_wait_s))
         self._key_rotation_retry_s = max(0.01, float(key_rotation_retry_s))
         self.expected_version = expected_version
         self._decode_status = decode_status
+        if decode_epp is not None:
+            self._decode_epp = decode_epp
+        else:
+            bound_self = getattr(decode_status, "__self__", None)
+            self._decode_epp = getattr(bound_self, "decode_epp", None)
         self._on_status = on_status
         self._on_state = on_state
         self._on_rtt = on_rtt
@@ -139,15 +197,16 @@ class HaierUssSession:
         self._clock = clock
 
         self._resolved_did = normalize_device_id_str(device_id)
+        self._did_bytes = normalize_device_id(self._resolved_did) if self._resolved_did else None
         self._stopped = False
         self._connected = False
         self._attrs: dict[str, Any] = {}
+        self._attr_keys: frozenset[str] = frozenset()
         self._localkey_version = 0
         self._last_rtt_ms: float | None = None
         self._last_error: Exception | None = None
 
         self._writer: asyncio.StreamWriter | None = None
-        self._reader: asyncio.StreamReader | None = None
         self._task: asyncio.Task[None] | None = None
         self._ka_task: asyncio.Task[None] | None = None
         self._ready_ev = asyncio.Event()
@@ -166,12 +225,31 @@ class HaierUssSession:
         self._last_rx_at = 0.0
 
     @property
+    def local_key(self) -> str:
+        return self._local_key
+
+    @local_key.setter
+    def local_key(self, value: str) -> None:
+        if value != self._local_key:
+            self._local_key = value
+            self._aes_cipher = None
+
+    def _get_cipher(self) -> Cipher:
+        if self._aes_cipher is None:
+            self._aes_cipher = uss_aes_cipher(self._local_key)
+        return self._aes_cipher
+
+    @property
     def connected(self) -> bool:
         return self._connected
 
     @property
     def attrs(self) -> dict[str, Any]:
         return dict(self._attrs)
+
+    @property
+    def live_attribute_keys(self) -> frozenset[str]:
+        return self._attr_keys
 
     @property
     def localkey_version(self) -> int:
@@ -191,10 +269,11 @@ class HaierUssSession:
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._supervisor(), name=f"haier_uss:{self.host}")
 
-    async def stop(self) -> None:
+    async def stop(self, *, clear_callbacks: bool = False) -> None:
         """Close the persistent session and stop background reconnects."""
         self._stopped = True
         self._connected = False
+        self._last_error = None
         self._ready_ev.clear()
         tasks = [t for t in (self._ka_task, self._task) if t is not None and not t.done()]
         for task in tasks:
@@ -206,6 +285,12 @@ class HaierUssSession:
                 await task
         self._ka_task = None
         self._task = None
+        if clear_callbacks:
+            self._on_status = None
+            self._on_state = None
+            self._on_rtt = None
+            self._on_key_rotated = None
+            self._on_rediscover = None
 
     async def wait_ready(self, timeout: float = 3.0) -> dict[str, Any]:
         """Wait for initial appliance status frame on this persistent session."""
@@ -245,7 +330,6 @@ class HaierUssSession:
 
     async def _close_writer(self) -> None:
         writer, self._writer = self._writer, None
-        self._reader = None
         if writer is not None:
             writer.close()
             with contextlib.suppress(Exception):
@@ -264,9 +348,14 @@ class HaierUssSession:
             writer = self._writer
             if writer is None:
                 raise HaierLocalProtocolError("haier uSS session not connected")
-            cae = build_cae_op_request(epp_frame, self._resolved_did, counter=self._op_counter)
+            cae = build_cae_op_request(
+                epp_frame,
+                self._resolved_did,
+                counter=self._op_counter,
+                did_bytes=self._did_bytes,
+            )
             self._op_counter = ((self._op_counter + 1) & 0xFFFFFFFF) or 1
-            ct = biz_encrypt(self._biz_sn, cae, self.local_key)
+            ct = biz_encrypt(self._biz_sn, cae, self._local_key, cipher=self._get_cipher())
             self._biz_sn = (self._biz_sn + 1) & 0xFFFFFFFF
             frame = encode_uss(
                 INFO_BIZ,
@@ -283,12 +372,12 @@ class HaierUssSession:
         """Send an ``INFO_HEARTBEAT`` (0xEA64) and measure round-trip time in milliseconds."""
         if self._stopped or not self._connected or self._writer is None:
             return None
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[float] = loop.create_future()
-        sn: int | None = None
         async with self._hb_lock:
             if self._stopped or not self._connected or self._writer is None:
                 return None
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[float] = loop.create_future()
+            sn: int | None = None
             try:
                 async with self._send_lock:
                     writer = self._writer
@@ -348,7 +437,7 @@ class HaierUssSession:
             fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             self._biz_waiters.append(fut)
             try:
-                await self._send_biz_epp(build_epp_frame(EPP_FRAME_TYPE_CTRL, EPP_CMD_GET_ALL))
+                await self._send_biz_epp(_EPP_GET_ALL_FRAME)
                 await asyncio.wait_for(fut, timeout=min(self.timeout, 4.0))
                 return True
             except (TimeoutError, HaierLocalProtocolError, OSError):
@@ -364,19 +453,31 @@ class HaierUssSession:
                 await asyncio.wait_for(initial_ev.wait(), timeout=self._passive_wait_s)
             if not initial_ev.is_set() and not self._stopped and self._writer is not None:
                 await self._query_4d01()
-            await self.probe_heartbeat(timeout_s=min(self.timeout, 1.5))
+            if self._on_rtt is not None:
+                await self.probe_heartbeat(timeout_s=min(self.timeout, 1.5))
 
+            ka_tick = 0
             while not self._stopped and self._writer is not None:
                 await asyncio.sleep(self.keepalive_s)
                 if self._stopped or self._writer is None:
                     break
+                ka_tick += 1
                 # 4D01 refreshes all attributes and resets the module's ~17s INFO_BIZ watchdog.
                 # Skip only if a user command already holds _cmd_lock (which also resets the watchdog).
+                ran_4d01 = False
                 ok_4d01 = True
                 if not self._cmd_lock.locked():
+                    ran_4d01 = True
                     ok_4d01 = await self._query_4d01()
                 stale = (self._clock() - self._last_rx_at) > (self.keepalive_s + max(self.timeout, 6.0))
-                hb_rtt = await self.probe_heartbeat(timeout_s=min(self.timeout, 1.5))
+                need_hb = (
+                    (not ok_4d01)
+                    or (not ran_4d01)
+                    or (self._on_rtt is not None)
+                    or (ka_tick % 5 == 0)
+                    or stale
+                )
+                hb_rtt = await self.probe_heartbeat(timeout_s=min(self.timeout, 1.5)) if need_hb else 1.0
                 if (not ok_4d01 and hb_rtt is None) or stale:
                     await self._close_writer()
                     break
@@ -388,10 +489,11 @@ class HaierUssSession:
     async def _read_loop(
         self, reader: asyncio.StreamReader, buf: bytearray, initial_ev: asyncio.Event
     ) -> None:
+        cipher = self._get_cipher()
         while not self._stopped:
             while buf:
                 try:
-                    msg, consumed = decode_uss(memoryview(buf))
+                    msg, consumed = decode_uss(buf)
                 except IncompleteUssFrameError:
                     break
                 del buf[:consumed]
@@ -403,7 +505,7 @@ class HaierUssSession:
                     continue
                 if msg.info_type != INFO_BIZ or len(msg.payload) < 48:
                     continue
-                _, body = biz_decrypt(msg.payload, self.local_key)
+                _, body = biz_decrypt(msg.payload, self._local_key, cipher=cipher)
                 self._notify_biz_waiters()
                 parts = epp_frame_parts(body)
                 if parts is not None and parts[0] == EPP_FRAME_TYPE_REFUSED:
@@ -413,25 +515,31 @@ class HaierUssSession:
                         )
                     continue
                 try:
-                    decoded = self._decode_status(body)
+                    if parts is not None and self._decode_epp is not None:
+                        decoded = self._decode_epp(*parts)
+                    else:
+                        decoded = self._decode_status(body)
                 except Exception as err:
                     _LOGGER.debug("Haier local codec failed to decode frame: %s", err)
                     decoded = None
                 if decoded is not None:
                     ft = parts[0] if parts is not None else 0
                     self._attrs.update(decoded)
+                    if not (decoded.keys() <= self._attr_keys):
+                        self._attr_keys = frozenset(self._attrs.keys())
                     self._ready_ev.set()
                     initial_ev.set()
-                    if self._on_status is not None and not self._stopped:
-                        with contextlib.suppress(Exception):
-                            self._on_status(dict(decoded), ft)
-                    if (
+                    need_cmd_res = (
                         self._cmd_fut is not None
                         and not self._cmd_fut.done()
                         and ft != EPP_FRAME_TYPE_REPORT
                         and (ft == EPP_FRAME_TYPE_RESP or ft != 0)
-                    ):
-                        self._cmd_fut.set_result(dict(decoded))
+                    )
+                    if self._on_status is not None and not self._stopped:
+                        with contextlib.suppress(Exception):
+                            self._on_status(dict(decoded) if need_cmd_res else decoded, ft)
+                    if need_cmd_res and self._cmd_fut is not None and not self._cmd_fut.done():
+                        self._cmd_fut.set_result(decoded)
 
             chunk = await reader.read(4096)
             if not chunk:
@@ -489,11 +597,12 @@ class HaierUssSession:
                         uinfo = await async_udiscovery_query(self.host, timeout=min(self.timeout, 2.0))
                         if uinfo is not None and uinfo.device_id:
                             self._resolved_did = normalize_device_id_str(uinfo.device_id)
+                            self._did_bytes = normalize_device_id(self._resolved_did)
                     if not self._resolved_did:
                         raise HaierLocalProtocolError(
                             "haier uSS requires mac/device_id (UDISCOVERY returned none)"
                         )
-                    if not self.local_key or not self.local_key.strip():
+                    if not self._local_key or not self._local_key.strip():
                         raise LocalKeyAuthError("haier uSS requires localKey")
 
                     reader, writer = await asyncio.wait_for(
@@ -502,7 +611,6 @@ class HaierUssSession:
                     _enable_tcp_nodelay(writer)
                     buf = bytearray()
                     self._writer = writer
-                    self._reader = reader
 
                     await self._send_raw(hello_frame(self._resolved_did, sn=1))
                     resp = await _read_uss_until(reader, buf, self.timeout, expect_type=INFO_HELLO_RESP)
@@ -515,10 +623,10 @@ class HaierUssSession:
                     done = await _read_uss_until(
                         reader, buf, self.timeout, expect_type=INFO_HELLO_DONE_RESP
                     )
-                    _, done_body = biz_decrypt(done.payload, self.local_key)
+                    _, done_body = biz_decrypt(done.payload, self._local_key, cipher=self._get_cipher())
                     if len(done_body) < 4:
                         raise HaierLocalProtocolError("uSS HELLO_DONE_RESP missing session sequence base")
-                    (biz_sn,) = struct.unpack_from(">I", done_body, 0)
+                    (biz_sn,) = _U32_STRUCT.unpack_from(done_body, 0)
 
                     self._session_id = session
                     self._speak = speak
@@ -545,7 +653,7 @@ class HaierUssSession:
                     raise
                 except Exception as err:
                     err_out = err
-                    self._last_error = err
+                    self._last_error = err.with_traceback(None)
                 finally:
                     if self._ka_task is not None and not self._ka_task.done():
                         self._ka_task.cancel()

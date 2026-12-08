@@ -70,6 +70,7 @@ from .protocol import (
     parse_hello_resp,
     read_epp_field,
     stuff_epp,
+    uss_aes_cipher,
     uss_aes_key,
 )
 from .session import HaierUssSession
@@ -137,5 +138,6 @@ __all__ = [
     "read_epp_field",
     "register_local_codec",
     "stuff_epp",
+    "uss_aes_cipher",
     "uss_aes_key",
 ]

@@ -619,3 +619,135 @@ async def test_setup_unload_and_ha_stop_lifecycle(
         assert DOMAIN not in hass.data
     finally:
         await hass.async_stop()
+
+
+@pytest.mark.asyncio
+async def test_resource_efficiency_delta_suppression_entity_footprint_and_noop_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hass = await _make_hass(tmp_path)
+    try:
+        # 1. No-op LocalControlConfig save / OptionsFlow submit triggers 0 disk writes
+        entry = _make_entry()
+        hass.config_entries._entries[entry.entry_id] = entry
+        update_calls: list[dict[str, Any]] = []
+        orig_update = hass.config_entries.async_update_entry
+
+        def spy_update(e: ConfigEntry, **kwargs: Any) -> bool:
+            update_calls.append(kwargs)
+            return orig_update(e, **kwargs)
+
+        monkeypatch.setattr(hass.config_entries, "async_update_entry", spy_update)
+        flow = OptionsFlowHandler(entry)
+        flow.hass = hass
+        flow.handler = entry.entry_id
+        res = await flow.async_step_local_control({"enabled": False, "hosts": ""})
+        assert res["type"] == "create_entry"
+        assert update_calls == []
+
+        # 2. Gateway __slots__, delta suppression, and reconnect full resync
+        gw = HaierLocalGateway(hass, lambda: "tok-1")
+        assert not hasattr(gw, "__dict__")
+        dev = _make_device("DevCase")
+        codec = Lhpa200LocalCodec()
+        gw._sessions["DEVCASE"] = gw._build_entry(
+            device=dev,
+            codec=codec,
+            norm_did="DEVCASE",
+            host="127.0.0.1",
+            port=56800,
+            local_key=_TEST_KEY,
+            key_ver=5132,
+        )
+        gw._sessions_by_raw_id[dev.id] = gw._sessions["DEVCASE"]
+
+        data_events: list[dict[str, Any]] = []
+        unsub = hass.bus.async_listen(
+            f"{DOMAIN}_{EVENT_DEVICE_DATA_CHANGED}",
+            lambda e: data_events.append(dict(e.data)),
+        )
+        try:
+            full = {
+                "onOffStatus": "true",
+                "currentTemperature": "49",
+                "targetTemperature": "50",
+            }
+            gw._on_session_status("DEVCASE", full, 0x06)
+            gw._on_session_status("DEVCASE", dict(full), 0x06)  # identical keepalive -> suppressed!
+            gw._on_session_status(
+                "DEVCASE",
+                {"onOffStatus": "true", "currentTemperature": "50", "targetTemperature": "50"},
+                0x06,
+            )
+            # Reconnect clears last_published_attrs -> next frame emits full snapshot
+            gw._on_session_state("DEVCASE", False, None)
+            gw._on_session_status("DEVCASE", full, 0x06)
+            await hass.async_block_till_done()
+
+            assert len(data_events) == 3
+            assert data_events[0]["attributes"] == full
+            assert data_events[1]["attributes"] == {"currentTemperature": "50"}
+            assert data_events[2]["attributes"] == full
+        finally:
+            unsub()
+
+        # 3. Single-key entity stores ONLY its own key and skips duplicate state writes
+        hass.data[DOMAIN] = {
+            "ignore_device_offline": False,
+            "gateway_connected": True,
+            "local_gateway": gw,
+        }
+        sw_attr = HaierAttribute("onOffStatus", "开关机", Platform.SWITCH)
+        sw = HaierSwitch(dev, sw_attr)
+        sw.hass = hass
+        write_count = 0
+        orig_write = sw.async_write_ha_state
+
+        def spy_write() -> None:
+            nonlocal write_count
+            write_count += 1
+            orig_write()
+
+        sw.async_write_ha_state = spy_write  # type: ignore[method-assign]
+        await sw.async_added_to_hass()
+
+        fire_event(
+            hass,
+            EVENT_DEVICE_DATA_CHANGED,
+            {
+                "deviceId": "DevCase",
+                "attributes": {
+                    "onOffStatus": "true",
+                    "currentTemperature": "49",
+                    "targetTemperature": "50",
+                },
+                "source": "local",
+            },
+        )
+        fire_event(
+            hass,
+            EVENT_DEVICE_DATA_CHANGED,
+            {
+                "deviceId": "DevCase",
+                "attributes": {"onOffStatus": "true", "currentTemperature": "51"},
+                "source": "local",
+            },
+        )
+        await hass.async_block_till_done()
+        assert sw._attributes_data == {"onOffStatus": "true"}
+        assert write_count == 1
+
+        # 4. DeviceGateway pre-filters live local keys and skips empty cloud snapshots
+        gw._sessions["DEVCASE"].session._connected = True
+        gw._sessions["DEVCASE"].session._attr_keys = frozenset({"onOffStatus"})
+        cloud_gw = HaierDeviceGateway.__new__(HaierDeviceGateway)
+        cloud_gw._hass = hass
+        assert cloud_gw._filter_local_attributes("DevCase", {"onOffStatus": "false"}) is None
+        assert cloud_gw._filter_local_attributes(
+            "DevCase", {"onOffStatus": "false", "resn1TimeHH": 8}
+        ) == {"resn1TimeHH": 8}
+
+        await gw.async_stop()
+        assert gw._sessions == {} and gw._sessions_by_raw_id == {} and gw._key_cache == {}
+    finally:
+        await hass.async_stop()

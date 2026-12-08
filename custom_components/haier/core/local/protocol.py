@@ -38,8 +38,14 @@ CAE_OP_REPORT = 0x2715
 MAX_USS_BUF = 65544
 
 _ZERO_IV = b"\x00" * 16
-_HDR_FMT = ">IHBBIHH"
-_HDR_LEN = struct.calcsize(_HDR_FMT)
+_HDR_STRUCT = struct.Struct(">IHBBIHH")
+_HDR_LEN = _HDR_STRUCT.size
+_U32_STRUCT = struct.Struct(">I")
+_U16_STRUCT = struct.Struct(">H")
+_HELLO_RESP_STRUCT = struct.Struct(">II")
+_BIZ_HDR_STRUCT = struct.Struct(">HI")
+_CAE_TAIL_STRUCT = struct.Struct(">II")
+_CAE_OP_REQUEST_PREFIX = _U32_STRUCT.pack(CAE_OP_REQUEST) + b"\x00" * 36
 _EPP_ESCAPE = b"\xff\x55"
 _MAX_BIZ_DATA_LEN = 0xE000
 
@@ -111,8 +117,7 @@ def encode_uss(
     """Encode a uSS message header and payload."""
     if len(payload) > 0xFFFF - 0x0A:
         raise HaierLocalProtocolError(f"uSS payload too large: {len(payload)}")
-    hdr = struct.pack(
-        _HDR_FMT,
+    hdr = _HDR_STRUCT.pack(
         USS_CODE_BASE + info_type,
         len(payload) + 0x0A,
         type_byte & 0xFF,
@@ -126,10 +131,10 @@ def encode_uss(
 
 def decode_uss(buf: bytes | bytearray | memoryview) -> tuple[UssMessage, int]:
     """Decode one uSS message from *buf*, returning ``(message, bytes_consumed)``."""
-    mv = memoryview(buf)
+    mv = buf if isinstance(buf, memoryview) else memoryview(buf)
     if len(mv) < _HDR_LEN:
         raise IncompleteUssFrameError("incomplete uSS frame")
-    info_code, length, type_byte, flag, sn, _code2, session = struct.unpack_from(_HDR_FMT, mv, 0)
+    info_code, length, type_byte, flag, sn, _code2, session = _HDR_STRUCT.unpack_from(mv, 0)
     if length < 0x0A or not (USS_CODE_BASE <= info_code <= USS_CODE_BASE + 0xFF):
         raise HaierLocalProtocolError(f"invalid uSS header: code=0x{info_code:x} len={length}")
     total = 6 + length
@@ -162,7 +167,7 @@ def parse_hello_resp(
         raise HaierLocalProtocolError(f"unexpected uSS handshake reply 0x{msg.info_code:x}")
     if len(msg.payload) < 8:
         raise HaierLocalProtocolError("truncated uSS HELLO_RESP payload")
-    status, version = struct.unpack_from(">II", msg.payload, 0)
+    status, version = _HELLO_RESP_STRUCT.unpack_from(msg.payload, 0)
     if status != 1:
         raise HaierLocalProtocolError(
             f"haier uSS rejected handshake (status={status}); check device_id/mac"
@@ -184,8 +189,12 @@ def uss_aes_key(local_key: str) -> bytes:
     return hashlib.md5(raw).digest()
 
 
-def _aes_cbc(key: bytes, data: bytes, *, decrypt: bool) -> bytes:
-    cipher = Cipher(algorithms.AES(key), modes.CBC(_ZERO_IV))
+def uss_aes_cipher(local_key: str) -> Cipher:
+    """Build a reusable AES-128-CBC cipher instance for *local_key*."""
+    return Cipher(algorithms.AES(uss_aes_key(local_key)), modes.CBC(_ZERO_IV))
+
+
+def _aes_cbc(cipher: Cipher, data: bytes | memoryview, *, decrypt: bool) -> bytes:
     op = cipher.decryptor() if decrypt else cipher.encryptor()
     return op.update(data) + op.finalize()
 
@@ -193,55 +202,55 @@ def _aes_cbc(key: bytes, data: bytes, *, decrypt: bool) -> bytes:
 def destuff_epp(blob: bytes) -> bytes:
     """Unescape ``FF 55 -> FF`` inside an EPP frame starting with ``FF FF``."""
     at = blob.find(EPP_HEAD)
-    if at < 0:
+    if at < 0 or blob.find(_EPP_ESCAPE, at + 2) < 0:
         return blob
-    body = blob[at + 2 :]
-    if _EPP_ESCAPE not in body:
-        return blob
-    out = bytearray()
-    i = 0
-    while i < len(body):
-        b = body[i]
-        out.append(b)
-        i += 1
-        if b == 0xFF and i < len(body) and body[i] == 0x55:
-            i += 1
-    return blob[: at + 2] + bytes(out)
+    return blob[: at + 2] + blob[at + 2 :].replace(_EPP_ESCAPE, b"\xff")
 
 
 def stuff_epp(frame: bytes) -> bytes:
     """Escape ``FF -> FF 55`` after the leading ``FF FF`` delimiter of *frame*."""
-    if not frame.startswith(EPP_HEAD):
+    if not frame.startswith(EPP_HEAD) or frame.find(0xFF, 2) < 0:
         return frame
-    out = bytearray(EPP_HEAD)
-    for b in frame[2:]:
-        out.append(b)
-        if b == 0xFF:
-            out.append(0x55)
-    return bytes(out)
+    return EPP_HEAD + frame[2:].replace(b"\xff", _EPP_ESCAPE)
 
 
-def biz_decrypt(ciphertext: bytes, local_key: str) -> tuple[int, bytes]:
+def biz_decrypt(
+    ciphertext: bytes,
+    local_key: str,
+    *,
+    cipher: Cipher | None = None,
+) -> tuple[int, bytes]:
     """Decrypt a uSS biz-data payload, verify integrity MD5, and return ``(biz_sn, body)``."""
     n = (len(ciphertext) // 16) * 16
     if n < 48:
         raise LocalKeyAuthError("uSS biz ciphertext too short")
-    pt = _aes_cbc(uss_aes_key(local_key), ciphertext[:n], decrypt=True)
-    rawlen, sn = struct.unpack_from(">HI", pt, 0)
+    aes = cipher if cipher is not None else uss_aes_cipher(local_key)
+    ct_view = memoryview(ciphertext)[:n] if n != len(ciphertext) else ciphertext
+    pt = _aes_cbc(aes, ct_view, decrypt=True)
+    mv = memoryview(pt)
+    rawlen, sn = _BIZ_HDR_STRUCT.unpack_from(mv, 0)
     datalen = rawlen - 0x28
     if not 0x28 < rawlen <= min(len(ciphertext) - 2, 0xE028) or 0x2A + datalen > len(pt):
         raise LocalKeyAuthError(
             f"uSS biz decrypt bad rawlen={rawlen} (payload={len(ciphertext)}B); check localKey"
         )
-    if hashlib.md5(pt[0x26 : 0x26 + datalen + 4]).digest() != pt[6:22]:
+    if hashlib.md5(mv[0x26 : 0x26 + datalen + 4]).digest() != mv[6:22]:
         raise LocalKeyAuthError("uSS biz MD5 integrity check failed; wrong or stale localKey")
     return sn, pt[0x2A : 0x2A + datalen]
 
 
-def biz_encrypt(sn: int, data: bytes, local_key: str, *, pre4: bytes | None = None) -> bytes:
+def biz_encrypt(
+    sn: int,
+    data: bytes,
+    local_key: str,
+    *,
+    pre4: bytes | None = None,
+    cipher: Cipher | None = None,
+) -> bytes:
     """Encrypt an outbound biz-data payload with AES-128-CBC (IV=0) and 5-digit nonce trailer."""
-    if len(data) > _MAX_BIZ_DATA_LEN:
-        raise HaierLocalProtocolError(f"uSS biz payload too large: {len(data)}")
+    data_len = len(data)
+    if data_len > _MAX_BIZ_DATA_LEN:
+        raise HaierLocalProtocolError(f"uSS biz payload too large: {data_len}")
     if pre4 is None:
         nonce5 = f"{secrets.randbelow(90000) + 10000}".encode("ascii")
     else:
@@ -252,40 +261,56 @@ def biz_encrypt(sn: int, data: bytes, local_key: str, *, pre4: bytes | None = No
         else:
             nonce5 = pre4[:5]
     pre4b = nonce5[:4]
-    rawlen = 0x28 + len(data)
-    pt = (
-        struct.pack(">HI", rawlen, sn & 0xFFFFFFFF)
-        + hashlib.md5(pre4b + data).digest()
-        + b"\x00" * 16
-        + pre4b
-        + data
-    )
-    if len(pt) % 16:
-        pt += b"\x00" * (16 - len(pt) % 16)
-    return _aes_cbc(uss_aes_key(local_key), pt, decrypt=False) + nonce5
+    rawlen = 0x28 + data_len
+    padded_len = (0x2A + data_len + 15) & ~15
+    pt = bytearray(padded_len)
+    _BIZ_HDR_STRUCT.pack_into(pt, 0, rawlen, sn & 0xFFFFFFFF)
+    md5 = hashlib.md5(pre4b)
+    md5.update(data)
+    pt[6:22] = md5.digest()
+    pt[0x26:0x2A] = pre4b
+    pt[0x2A : 0x2A + data_len] = data
+    aes = cipher if cipher is not None else uss_aes_cipher(local_key)
+    return _aes_cbc(aes, memoryview(pt), decrypt=False) + nonce5
 
 
 def build_epp_frame(frame_type: int, cmd: bytes, data: bytes = b"") -> bytes:
     """Build an EPP ``FF FF | len | 00*6 | type | cmd(2) | data | checksum`` frame."""
     if len(cmd) != 2:
         raise HaierLocalProtocolError("EPP cmd must be exactly 2 bytes")
-    payload = b"\x00" * 6 + bytes([frame_type & 0xFF]) + cmd + data
-    body_len = len(payload) + 1
+    data_len = len(data)
+    body_len = 10 + data_len
     if body_len > 0xFF:
         raise HaierLocalProtocolError(f"EPP frame body too large: {body_len}")
-    body = bytes([body_len]) + payload
-    checksum = (sum(body) + 0x55 * body.count(0xFF)) & 0xFF
-    return EPP_HEAD + body + bytes([checksum])
+    out = bytearray(13 + data_len)
+    out[0:2] = EPP_HEAD
+    out[2] = body_len
+    out[9] = frame_type & 0xFF
+    out[10:12] = cmd
+    if data_len:
+        out[12 : 12 + data_len] = data
+    body = bytes(out[2 : 12 + data_len])
+    checksum = sum(body)
+    if 0xFF in body:
+        checksum += 0x55 * body.count(0xFF)
+    out[12 + data_len] = checksum & 0xFF
+    return bytes(out)
 
 
-def build_cae_op_request(epp_frame: bytes, device_id: str, counter: int = 1) -> bytes:
+def build_cae_op_request(
+    epp_frame: bytes,
+    device_id: str,
+    counter: int = 1,
+    *,
+    did_bytes: bytes | None = None,
+) -> bytes:
     """Wrap an EPP frame inside a CAE 0x2714 outbound request envelope."""
     wire = stuff_epp(epp_frame)
+    did = did_bytes if did_bytes is not None else normalize_device_id(device_id)
     return (
-        struct.pack(">I", CAE_OP_REQUEST)
-        + b"\x00" * 36
-        + normalize_device_id(device_id)
-        + struct.pack(">II", counter & 0xFFFFFFFF, len(wire))
+        _CAE_OP_REQUEST_PREFIX
+        + did
+        + _CAE_TAIL_STRUCT.pack(counter & 0xFFFFFFFF, len(wire))
         + wire
     )
 
@@ -299,7 +324,7 @@ def read_epp_field(data: bytes, start_word: int, start_bit: int, length: int) ->
     end = 2 * high
     if low < 1 or end > len(data):
         return None
-    raw = int.from_bytes(data[2 * (low - 1) : end], "big")
+    raw = int.from_bytes(memoryview(data)[2 * (low - 1) : end], "big")
     return (raw >> (start_bit % 16)) & ((1 << length) - 1)
 
 
@@ -316,32 +341,32 @@ def _try_parse_epp_candidate(candidate: bytes) -> tuple[int, bytes, bytes] | Non
     body = frame[2:end]
     got_cs = frame[end]
     raw_sum = sum(body) & 0xFF
-    stuffed_sum = (raw_sum + 0x55 * body.count(0xFF)) & 0xFF
-    if got_cs not in (raw_sum, stuffed_sum):
-        return None
-    return frame[9], bytes(frame[10:12]), bytes(frame[12:end])
+    if got_cs != raw_sum:
+        if 0xFF not in body:
+            return None
+        if got_cs != (raw_sum + 0x55 * body.count(0xFF)) & 0xFF:
+            return None
+    return frame[9], frame[10:12], frame[12:end]
 
 
 def epp_frame_parts(blob: bytes) -> tuple[int, bytes, bytes] | None:
     """Extract and checksum-validate ``(frame_type, cmd, data)`` from a CAE/EPP payload."""
-    candidates: list[bytes] = []
-    if len(blob) >= 82:
-        (op,) = struct.unpack_from(">I", blob, 0)
-        if op == CAE_OP_REPORT and blob[80:82] == EPP_HEAD:
-            (cae_len,) = struct.unpack_from(">H", blob, 78)
+    if len(blob) >= 82 and blob[80:82] == EPP_HEAD:
+        (op,) = _U32_STRUCT.unpack_from(blob, 0)
+        cae_len = 0
+        if op == CAE_OP_REPORT:
+            (cae_len,) = _U16_STRUCT.unpack_from(blob, 78)
+        elif op == CAE_OP_REQUEST:
+            (cae_len,) = _U32_STRUCT.unpack_from(blob, 76)
+        if op in (CAE_OP_REPORT, CAE_OP_REQUEST):
             if 13 <= cae_len <= len(blob) - 80:
-                candidates.append(blob[80 : 80 + cae_len])
-            candidates.append(blob[80:])
-        elif op == CAE_OP_REQUEST and blob[80:82] == EPP_HEAD:
-            (cae_len,) = struct.unpack_from(">I", blob, 76)
-            if 13 <= cae_len <= len(blob) - 80:
-                candidates.append(blob[80 : 80 + cae_len])
-            candidates.append(blob[80:])
-
-    for candidate in candidates:
-        parsed = _try_parse_epp_candidate(candidate)
-        if parsed is not None:
-            return parsed
+                parsed = _try_parse_epp_candidate(blob[80 : 80 + cae_len])
+                if parsed is not None:
+                    return parsed
+            if 80 + cae_len != len(blob):
+                parsed = _try_parse_epp_candidate(blob[80:])
+                if parsed is not None:
+                    return parsed
 
     pos = 0
     while True:

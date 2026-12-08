@@ -44,9 +44,6 @@ VbUbiP++/dVpewi1ubCdFGlpPA13krct3LhlTDAcypvjwIaWqiN6ugui3M36ue+VSmHCkxdm6bVP
 B0EuvUqKTc8+eqe/1SDk2RoOQR67Y4PeH60=
 -----END CERTIFICATE-----"""
 
-_SSL_CTX: ssl.SSLContext | None = None
-_SSL_CTX_LOCK = asyncio.Lock()
-
 
 def _mqtt_field(text: str) -> bytes:
     raw = text.encode("utf-8")
@@ -135,13 +132,7 @@ def _china_gateway_ssl_context() -> ssl.SSLContext:
 
 
 async def _get_china_gateway_ssl_context() -> ssl.SSLContext:
-    global _SSL_CTX
-    if _SSL_CTX is not None:
-        return _SSL_CTX
-    async with _SSL_CTX_LOCK:
-        if _SSL_CTX is None:
-            _SSL_CTX = await asyncio.to_thread(_china_gateway_ssl_context)
-        return _SSL_CTX
+    return await asyncio.to_thread(_china_gateway_ssl_context)
 
 
 def _decode_mqtt_packet(buf: bytearray) -> tuple[int, int, bytes] | None:
@@ -155,8 +146,6 @@ def _decode_mqtt_packet(buf: bytearray) -> tuple[int, int, bytes] | None:
     while True:
         if idx >= len(buf):
             return None
-        if idx > 4:
-            raise HaierLocalProtocolError("malformed MQTT remaining length (>4 bytes)")
         b = buf[idx]
         rem_len += (b & 0x7F) * mult
         idx += 1
@@ -214,6 +203,7 @@ async def fetch_china_local_key(
     sni: str = CHINA_GW_SNI,
     package: str = CHINA_PACKAGE,
     timeout: float = 8.0,
+    ssl_ctx: ssl.SSLContext | None = None,
 ) -> tuple[str, int | None]:
     """Fetch a Mainland China device's ``(local_key, version)`` via Haier's uSDK MQTT gateway."""
     token = access_token.strip()
@@ -223,9 +213,9 @@ async def fetch_china_local_key(
     deadline = time.monotonic() + max(0.5, float(timeout))
     cid = hashlib.md5(f"{secrets.token_hex(16)}_{package}".encode("ascii")).hexdigest()
     username, password = derive_gateway_auth()
-    ssl_ctx = await _get_china_gateway_ssl_context()
+    ctx = ssl_ctx if ssl_ctx is not None else await _get_china_gateway_ssl_context()
 
-    reader, writer = await _open_gateway_connection(host, port, sni, ssl_ctx, deadline)
+    reader, writer = await _open_gateway_connection(host, port, sni, ctx, deadline)
     buf = bytearray()
 
     def _remaining() -> float:

@@ -16,7 +16,6 @@ from .protocol import (
     HaierLocalProtocolError,
     build_epp_frame,
     epp_frame_parts,
-    read_epp_field,
 )
 
 MODE_NAME_TO_EPP: dict[str, int] = {
@@ -25,6 +24,9 @@ MODE_NAME_TO_EPP: dict[str, int] = {
     "fast_heat": 2,
     "vacation": 3,
 }
+
+_U32_STRUCT = struct.Struct(">I")
+_U16_STRUCT = struct.Struct(">H")
 
 
 def _parse_bool(value: Any) -> bool:
@@ -44,6 +46,7 @@ def _parse_bool(value: Any) -> bool:
 class LocalDeviceCodec(ABC):
     """Base interface for translating Haier EPP payloads to/from cloud digital-model attrs."""
 
+    __slots__ = ()
     name: str = ""
 
     @abstractmethod
@@ -68,6 +71,7 @@ class LocalDeviceCodec(ABC):
 class Lhpa200LocalCodec(LocalDeviceCodec):
     """Verified EPP 6D01/5Dxx codec for Haier LHPA200-1.0HU1 air-source heat-pump water heater."""
 
+    __slots__ = ()
     name = "lhpa200"
     _PRODUCT_NAMES = frozenset({"lhpa200-1.0hu1"})
     _PRODUCT_CODES = frozenset({"gk0gxp009"})
@@ -85,46 +89,39 @@ class Lhpa200LocalCodec(LocalDeviceCodec):
             return True
         return False
 
-    def decode_status(self, blob: bytes) -> dict[str, Any] | None:
-        parts = epp_frame_parts(blob)
-        if parts is None:
-            return None
-        frame_type, cmd, data = parts
+    def decode_epp(self, frame_type: int, cmd: bytes, data: bytes) -> dict[str, Any] | None:
+        """Decode pre-extracted EPP frame parts into cloud attribute values."""
         if frame_type == EPP_FRAME_TYPE_REFUSED or cmd == EPP_RPT_ALARM:
             return None
         if cmd != EPP_RPT_STATUS or len(data) < 48:
             return None
 
-        cur_temp = read_epp_field(data, 1, 8, 8)
-        tgt_temp = read_epp_field(data, 1, 0, 8)
-        odd_hot = read_epp_field(data, 3, 0, 16)
-        run_power = read_epp_field(data, 6, 8, 8)
-        env_temp = read_epp_field(data, 19, 8, 8)
-        energy_saved = read_epp_field(data, 21, 0, 32)
-        defrost = read_epp_field(data, 23, 12, 1)
-        work_status = read_epp_field(data, 23, 7, 1)
-        dual_heater = read_epp_field(data, 23, 6, 1)
-        running_mode = read_epp_field(data, 23, 1, 5)
-        power = read_epp_field(data, 23, 0, 1)
-
+        w23_hi = data[44]
+        w23_lo = data[45]
         return {
-            "onOffStatus": "true" if power else "false",
-            "runningMode": str((running_mode or 0) + 1),
-            "targetTemperature": str((tgt_temp or 0) + 30),
-            "currentTemperature": str(cur_temp or 0),
-            "envTemperature": str((env_temp if env_temp is not None else 50) - 50),
-            "workStatus": "2" if work_status else "1",
-            "defrostStatus": "true" if defrost else "false",
-            "runPower": str((run_power or 0) * 100),
-            "energySaved": str(energy_saved or 0),
-            "dualHeaterMode": "true" if dual_heater else "false",
-            "oddHotWater": str(odd_hot or 0),
+            "onOffStatus": "true" if (w23_lo & 1) else "false",
+            "runningMode": str(((w23_lo >> 1) & 0x1F) + 1),
+            "targetTemperature": str(data[1] + 30),
+            "currentTemperature": str(data[0]),
+            "envTemperature": str(data[36] - 50),
+            "workStatus": "2" if (w23_lo & 0x80) else "1",
+            "defrostStatus": "true" if (w23_hi & 0x10) else "false",
+            "runPower": str(data[10] * 100),
+            "energySaved": str(_U32_STRUCT.unpack_from(data, 38)[0]),
+            "dualHeaterMode": "true" if (w23_lo & 0x40) else "false",
+            "oddHotWater": str((data[4] << 8) | data[5]),
         }
+
+    def decode_status(self, blob: bytes) -> dict[str, Any] | None:
+        parts = epp_frame_parts(blob)
+        if parts is None:
+            return None
+        return self.decode_epp(*parts)
 
     def encode_command(self, attr_name: str, value: Any) -> bytes | None:
         if attr_name == "onOffStatus":
             flag = _parse_bool(value)
-            return build_epp_frame(EPP_FRAME_TYPE_CTRL, b"\x5d\x00", struct.pack(">H", 1 if flag else 0))
+            return build_epp_frame(EPP_FRAME_TYPE_CTRL, b"\x5d\x00", _U16_STRUCT.pack(1 if flag else 0))
 
         if attr_name == "targetTemperature":
             if isinstance(value, bool):
@@ -136,16 +133,29 @@ class Lhpa200LocalCodec(LocalDeviceCodec):
             if not math.isfinite(temp_f):
                 raise HaierLocalProtocolError(f"non-finite targetTemperature value: {value!r}")
             temp = max(35, min(75, int(round(temp_f))))
-            return build_epp_frame(EPP_FRAME_TYPE_CTRL, b"\x5d\x01", struct.pack(">H", temp - 30))
+            return build_epp_frame(EPP_FRAME_TYPE_CTRL, b"\x5d\x01", _U16_STRUCT.pack(temp - 30))
 
         if attr_name == "runningMode":
             if isinstance(value, bool):
                 raise HaierLocalProtocolError(f"unsupported runningMode: {value!r}")
-            if isinstance(value, str) and value.strip().lower() in MODE_NAME_TO_EPP:
-                code = MODE_NAME_TO_EPP[value.strip().lower()]
+            if isinstance(value, str):
+                norm_mode = value.strip().lower()
+                if norm_mode in MODE_NAME_TO_EPP:
+                    code = MODE_NAME_TO_EPP[norm_mode]
+                else:
+                    try:
+                        num_f = float(norm_mode)
+                    except ValueError as err:
+                        raise HaierLocalProtocolError(f"unsupported runningMode: {value!r}") from err
+                    if not math.isfinite(num_f) or not num_f.is_integer():
+                        raise HaierLocalProtocolError(f"unsupported runningMode: {value!r}")
+                    mode_idx = int(num_f)
+                    if not (1 <= mode_idx <= 15):
+                        raise HaierLocalProtocolError(f"runningMode out of range (1..15): {value!r}")
+                    code = mode_idx - 1
             else:
                 try:
-                    num_f = float(value) if not isinstance(value, str) else float(value.strip())
+                    num_f = float(value)
                 except (TypeError, ValueError) as err:
                     raise HaierLocalProtocolError(f"unsupported runningMode: {value!r}") from err
                 if not math.isfinite(num_f) or not num_f.is_integer():
@@ -154,11 +164,11 @@ class Lhpa200LocalCodec(LocalDeviceCodec):
                 if not (1 <= mode_idx <= 15):
                     raise HaierLocalProtocolError(f"runningMode out of range (1..15): {value!r}")
                 code = mode_idx - 1
-            return build_epp_frame(EPP_FRAME_TYPE_CTRL, b"\x5d\x04", struct.pack(">H", code))
+            return build_epp_frame(EPP_FRAME_TYPE_CTRL, b"\x5d\x04", _U16_STRUCT.pack(code))
 
         if attr_name == "dualHeaterMode":
             flag = _parse_bool(value)
-            return build_epp_frame(EPP_FRAME_TYPE_CTRL, b"\x5d\x05", struct.pack(">H", 1 if flag else 0))
+            return build_epp_frame(EPP_FRAME_TYPE_CTRL, b"\x5d\x05", _U16_STRUCT.pack(1 if flag else 0))
 
         if attr_name == "getAllProperty":
             return build_epp_frame(EPP_FRAME_TYPE_CTRL, EPP_CMD_GET_ALL)
