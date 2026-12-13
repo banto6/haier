@@ -59,7 +59,8 @@ class HaierDeviceGateway:
         server = await self._client.get_device_gateway()
         _LOGGER.debug('device gateway: {}'.format(server))
 
-        agClientId = self._client_id
+        # 每次连接使用随机标识：固定标识在网关侧可能残留失效会话，导致控制被拒(errNo 1)且收不到推送
+        agClientId = random_str(32)
         cancels = []
         try:
             params = {'token': self._token, 'agClientId': agClientId}
