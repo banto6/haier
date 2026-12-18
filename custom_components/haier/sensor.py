@@ -29,14 +29,13 @@ class HaierSensor(HaierAbstractEntity, SensorEntity):
         super().__init__(device, attribute)
 
     def _update_value(self):
-        comparison_table = self._attribute.ext.get('value_comparison_table', {})
-
         value = self._attributes_data[self._attribute.key]
         if value in (None, ''):
             self._attr_native_value = None
             return
 
-        self._attr_native_value = comparison_table[value] if value in comparison_table else value
+        comparison_table = self._attribute.ext.get('value_comparison_table')
+        self._attr_native_value = comparison_table.get(str(value)) if comparison_table is not None else value
 
 
 
