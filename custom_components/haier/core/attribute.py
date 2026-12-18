@@ -121,17 +121,7 @@ class V1SpecAttributeParser(HaierAttributeParser, ABC):
         for attr in attributes:
             if attr['name'].lower() in _control_attrs \
                     and equals_ignore_case(attr['valueRange']['type'], 'LIST'):
-                value_comparison_table = {}
-                for item in attr['valueRange']['dataList']:
-                    value_comparison_table[str(item['data'])] = item['desc']
-                    value_comparison_table[str(item['desc'])] = item['data']
-                yield HaierAttribute(
-                    attr['name'] + '_sel',
-                    attr['desc'],
-                    Platform.SELECT,
-                    {'options': [item['desc'] for item in attr['valueRange']['dataList']]},
-                    {'value_comparison_table': value_comparison_table, 'data_key': attr['name']}
-                )
+                yield self._parse_as_select(attr, entity_key=attr['name'] + '_sel')
 
 
     @staticmethod
@@ -179,21 +169,16 @@ class V1SpecAttributeParser(HaierAttributeParser, ABC):
         return HaierAttribute(attribute['name'], attribute['desc'], Platform.NUMBER, options)
 
     @staticmethod
-    def _parse_as_select(attribute):
-        value_comparison_table = {}
-        for item in attribute['valueRange']['dataList']:
-            value_comparison_table[str(item['data'])] = item['desc']
-            value_comparison_table[str(item['desc'])] = item['data']
-
+    def _parse_as_select(attribute, *, entity_key=None):
+        data_key = attribute['name']
+        data_list = attribute['valueRange']['dataList']
         ext = {
-            'value_comparison_table': value_comparison_table
+            'data_key': data_key,
+            'option_by_value': {str(item['data']): item['desc'] for item in data_list},
+            'value_by_option': {str(item['desc']): item['data'] for item in data_list},
         }
-
-        options = {
-            'options': [item['desc'] for item in attribute['valueRange']['dataList']]
-        }
-
-        return HaierAttribute(attribute['name'], attribute['desc'], Platform.SELECT, options, ext)
+        options = {'options': [item['desc'] for item in data_list]}
+        return HaierAttribute(entity_key or data_key, attribute['desc'], Platform.SELECT, options, ext)
 
     @staticmethod
     def _parse_as_switch(attribute):
