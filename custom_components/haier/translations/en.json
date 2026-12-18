@@ -43,7 +43,8 @@
     },
     "options": {
         "error": {
-            "auth_error": "Authentication failed: {reason}"
+            "auth_error": "Authentication failed: {reason}",
+            "invalid_host": "Invalid IP address or hostname. Separate multiple entries with commas or spaces."
         },
         "abort": {
             "reauth_started": "Re-authentication started. Close this dialog and finish the authorization in the Haier integration card."
@@ -54,6 +55,7 @@
                     "account": "Update account",
                     "device": "Device Filter",
                     "entity_device_selector": "Entity Filter",
+                    "local_control": "Local LAN Control (Experimental)",
                     "preferences": "Preferences"
                 }
             },
@@ -81,6 +83,14 @@
                     "client_id": "Client Id",
                     "refresh_token": "Refresh Token",
                     "app_source": "Token source"
+                }
+            },
+            "local_control": {
+                "title": "Local LAN Control (Experimental)",
+                "description": "Connect directly to supported appliances over LAN TCP 56800 (Haier uSS v2). Unsupported models or attributes automatically fall back to the cloud gateway.",
+                "data": {
+                    "enabled": "Enable local LAN control",
+                    "hosts": "Additional appliance IPs (optional, comma-separated, for cross-subnet unicast discovery)"
                 }
             },
             "preferences": {

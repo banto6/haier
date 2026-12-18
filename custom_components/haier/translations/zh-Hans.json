@@ -43,7 +43,8 @@
     },
     "options": {
         "error": {
-            "auth_error": "认证失败：{reason}"
+            "auth_error": "认证失败：{reason}",
+            "invalid_host": "设备 IP 或主机名格式无效，多个地址请用逗号或空格分隔。"
         },
         "abort": {
             "reauth_started": "已开始重新认证，请关闭本对话框，在 Haier 集成卡片上完成授权。"
@@ -54,6 +55,7 @@
                     "account": "更新账户",
                     "device": "设备筛选",
                     "entity_device_selector": "实体筛选",
+                    "local_control": "局域网本地控制（实验性）",
                     "preferences": "偏好设置"
                 }
             },
@@ -81,6 +83,14 @@
                     "client_id": "Client Id",
                     "refresh_token": "Refresh Token",
                     "app_source": "Token来源"
+                }
+            },
+            "local_control": {
+                "title": "局域网本地控制（实验性）",
+                "description": "启用后将尝试通过局域网 TCP 56800（海尔 uSS v2 协议）直连受支持设备；未适配机型或未覆盖属性自动回退云端网关。",
+                "data": {
+                    "enabled": "启用局域网本地控制",
+                    "hosts": "补充设备 IP（可选，逗号分隔，用于跨网段单播发现）"
                 }
             },
             "preferences": {
