@@ -166,7 +166,10 @@ class V1SpecAttributeParser(HaierAttributeParser, ABC):
         if unit:
             options['native_unit_of_measurement'] = unit
 
-        return HaierAttribute(attribute['name'], attribute['desc'], Platform.NUMBER, options)
+        return HaierAttribute(
+            attribute['name'], attribute['desc'], Platform.NUMBER, options,
+            ext={'data_type': step['dataType']},
+        )
 
     @staticmethod
     def _parse_as_select(attribute, *, entity_key=None):
