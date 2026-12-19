@@ -102,6 +102,8 @@ class HaierDeviceGateway:
                 _LOGGER.debug('device gateway connected')
                 was_connected = True
                 self._ws = ws
+                # 控制指令必须使用与当前连接一致的 agClientId，否则网关会断开连接（#315）
+                self._ag_client_id = agClientId
                 self._set_connected(True)
 
                 # 订阅设备状态
