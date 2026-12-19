@@ -27,8 +27,9 @@ DEFAULT_LANGUAGE = 'zh-Hans'
 # OAuth 配置
 OAUTH2_AUTH_URL = 'https://account.haier.com/oauth/authorize'
 # 海尔为这个 client_id 只注册了这一个回调值，且换 token 时会逐字符比对。
-# 运行时用 haier.oauth2.get_redirect_uri() 按 HA 的 external_url/internal_url
-# 推导，只有推导结果与本值一致时才允许走网页登录；本值同时作为推导失败时的兜底。
+# 运行时 haier.oauth2.get_redirect_uri() 固定返回本值作为授权/换 token 的
+# redirect_uri；若 HA 的 external_url/internal_url 推导结果不同，配置流会展示
+# 提示页，告知用户在授权后手动把浏览器回调地址改写为推导出的实际 HA 地址。
 OAUTH2_CALLBACK_URL = 'http://homeassistant.local:8123/auth/external/callback'
 # external callback 的相对路径，拼在 HA 对外地址之后
 OAUTH2_CALLBACK_PATH = '/auth/external/callback'

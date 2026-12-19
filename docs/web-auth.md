@@ -1,6 +1,6 @@
 # 网页授权登录：mDNS 与访问地址要求
 
-官方授权页登录对访问地址有硬性要求，不同安装方式需要做的事不一样。先按自己的安装方式对号入座，具体原因和操作见后文。
+海尔服务端只登记了一个固定回调地址；插件在授权请求和 token 交换阶段都固定使用该登记地址。若 Home Assistant 当前访问地址恰好就是登记地址，可以直接在浏览器完成回调；否则配置流会先展示提示页，你需要先在浏览器完成授权，再手动把自动跳转的回调地址前缀改为实际 Home Assistant 推导出的网址，保留路径和查询参数不变。下文同时说明直接回调所需的 mDNS/地址配置和手动改写方法。
 
 ## 不同安装方式是否需要配置 mDNS
 
@@ -21,15 +21,20 @@
 
 海尔只为网页授权注册了一个固定的回调地址 `http://homeassistant.local:8123/auth/external/callback`，并且在用 `code` 换 `access_token` 时会对 `redirectUri` 做逐字符比对——协议、主机名、端口、路径任一不同，都会在最后一步被判为 `invalid_grant: Invalid redirect`。这个白名单在服务端，插件无法修改。
 
-所以走官方授权页登录时，要同时满足三条：
+如果希望浏览器授权后直接跳回 Home Assistant、无需手动改写地址，需要同时满足三条：
 
 1. Home Assistant 的对外地址是 `http://homeassistant.local:8123`（即 `external_url`；未配置时用 `internal_url`）；
 2. `homeassistant.local` 能解析到这台 Home Assistant 所在主机的 IP；
 3. 发起授权的浏览器（电脑或手机）能直接访问该 IP 的 8123 端口。
 
-插件在跳转授权页之前会先按当前地址推导一次回调地址，不匹配就直接中止，不会让用户白跑一趟授权页：
+如果 HA 当前推导出的地址不是登记地址（例如使用 HTTPS 域名），配置流会先展示提示页，而不是直接中止：
 
-> 网页登录不可用：海尔只接受回调地址 http://homeassistant.local:8123/auth/external/callback，而根据当前 Home Assistant 的访问地址推导出的回调是 ……。请把「设置 → 系统 → 网络」中的 external_url 配置为与之匹配的地址后重试，或改用「账号密码登录」。
+- 提示页会明确说明本次授权将强制使用服务器登记的固定回调地址 `http://homeassistant.local:8123/auth/external/callback`；
+- 点击继续后进入海尔官方授权页，授权请求和后续 code 换 token 都使用该登记地址，保证海尔服务端逐字符校验通过；
+- 授权成功后浏览器会自动跳转到 `http://homeassistant.local:8123/auth/external/callback?code=...&state=...`；
+- 如果该地址无法访问，请手动把地址栏中的回调地址前缀替换为当前 HA 推导出的网址（例如 `https://你的域名/auth/external/callback?code=...&state=...`），保留 `/auth/external/callback` 路径以及 `?code=...&state=...` 查询参数不变，回车打开即可完成授权。
+
+> 注意：这是本地 workaround，依赖 Home Assistant `/auth/external/callback` 视图只校验 `state` JWT、不校验请求 Host 的行为；授权请求和换 token 阶段都必须使用同一个登记地址，只改其中一处会被海尔以 `invalid_grant: Invalid redirect` 拒绝。
 
 ## external_url 怎么配
 
@@ -43,7 +48,7 @@ homeassistant:
   internal_url: "http://192.168.1.10:8123"
 ```
 
-如果提示回调地址不匹配，比较提示中的两个地址。常见差异是协议为 HTTPS、主机名为公网域名或 IP、端口不是 8123，或地址中带有 `/lovelace` 等路径。如果需要保留现有的对外地址，可以改用账号密码登录。
+如果出现官方授权提示页并显示推导出的地址与登记地址不一致，常见差异是协议为 HTTPS、主机名为公网域名或 IP、端口不是 8123，或地址中带有 `/lovelace` 等路径。可以按提示页说明在授权后手动改写浏览器回调地址，或直接改用账号密码登录。
 
 ## 在 Linux 宿主机上发布 homeassistant.local
 
@@ -115,8 +120,8 @@ ping homeassistant.local
 
 | 现象 | 原因与处理 |
 | --- | --- |
-| 集成提示「网页登录不可用：海尔只接受回调地址 ……」 | `external_url` 与注册值不一致，按上文改；或直接用账号密码登录 |
-| 授权页登录成功后仍报 `invalid_grant: Invalid redirect` | 实际发出的 `redirectUri` 与注册值不同：检查协议（必须 http）、端口（必须 8123）、主机名和路径，以及是否被反向代理改写了地址 |
+| 出现「官方授权（使用登记回调地址）」提示页 | HA 推导地址与海尔登记回调不同；按提示页在授权后手动把浏览器回调地址前缀改为推导出的 HA 网址，保留路径和 query；或把 `external_url` 配成登记地址，或改用账号密码登录 |
+| 授权页登录成功后仍报 `invalid_grant: Invalid redirect` | 实际发出的 `redirectUri` 与注册值不同：确认授权请求和换 token 都固定使用 `http://homeassistant.local:8123/auth/external/callback`，不要只改其中一处；也检查反向代理是否改写了回调地址 |
 | `avahi-resolve` 没有任何输出 | avahi-daemon 没运行、主机不在同一广播域，或路由器禁止组播 / 开了 AP 隔离 |
 | avahi 日志出现 `Local name collision` | `/etc/avahi/hosts` 与 `avahi-publish` 同时在发布同名记录，只保留一个 |
 | 电脑能访问、手机不能 | 两台设备不在同一子网或被 AP 隔离；部分 Android 浏览器不解析 `.local` 域名，改用电脑 / iPhone 授权 |
