@@ -1,0 +1,148 @@
+{
+    "config": {
+        "error": {
+            "auth_error": "Kimlik doğrulama başarısız: {reason}"
+        },
+        "abort": {
+            "get_access_token_error": "Geçerli bir erişim belirteci alınamadı",
+            "auth_implementation_unset": "Yetkilendirme uygulaması ayarlanmamış",
+            "oauth_token_error": "OAuth yetkilendirmesi işlenemedi",
+            "oauth_redirect_mismatch": "Web ile oturum açma kullanılamıyor: Haier yalnızca {required} geri çağırma adresini kabul ediyor, ancak bu Home Assistant örneğinden türetilen adres {current}. Ayarlar > Sistem > Ağ altından external_url değerini eşleşen bir adrese ayarlayıp tekrar deneyin veya hesap ve parola ile giriş yapın.",
+            "reauth_successful": "Yeniden kimlik doğrulama başarılı.",
+            "already_configured": "Bu hesap zaten yapılandırılmış. Yeniden yetkilendirmek istiyorsanız önce Ayarlar > Cihazlar ve Hizmetler bölümünden mevcut Haier entegrasyonunu kaldırın.",
+            "oauth_unsupported_ha_version": "Bu Home Assistant sürümü web yetkilendirmesi için gereken yardımcıyı sağlamıyor. Lütfen bunun yerine telefon + parola veya elle belirteç girişi kullanın."
+        },
+        "step": {
+            "user": {
+                "title": "Haier Bağla",
+                "description": "Bir oturum açma yöntemi seçin.",
+                "menu_options": {
+                    "oauth": "Belirteç almak için resmi yetkilendirme ile oturum aç (önerilen)",
+                    "phone_login": "Hesap ve parolanızla otomatik belirteç alarak oturum aç (önerilen)",
+                    "manual": "Elle girilen bir belirteçle oturum aç (gelişmiş)"
+                }
+            },
+            "manual": {
+                "data": {
+                    "client_id": "İstemci Kimliği",
+                    "refresh_token": "Yenileme Belirteci",
+                    "app_source": "Belirteç kaynağı"
+                },
+                "description": "İstemci kimliğinizi ve geçerli bir yenileme belirtecini girin.",
+                "title": "Haier Bağla"
+            },
+            "phone_login": {
+                "title": "Haier Bağla",
+                "description": "Haier Smart Home hesabınızın telefon numarasını ve parolasını girin. Parolanız yalnızca bu oturum açma işlemi için kullanılır ve Home Assistant'ta saklanmaz.",
+                "data": {
+                    "phone": "Telefon numarası",
+                    "password": "Parola"
+                }
+            },
+            "oauth_redirect_hint": {
+                "title": "Resmi yetkilendirme (kayıtlı geri çağırma)",
+                "description": "Haier yalnızca tek bir geri çağırma adresini kaydeder. Bu resmi yetkilendirme zorunlu olarak o kayıtlı adresi kullanacaktır:\n\n{required}\n\nBu Home Assistant örneğinden türetilen adresten farklı olsa bile devam edebilirsiniz.\n\nYetkilendirme sonrasında tarayıcı otomatik olarak yukarıdaki kayıtlı adrese yönlenecektir. Home Assistant'a başka bir adresten erişiyorsanız tarayıcı adres çubuğundaki geri çağırma URL'sini bu Home Assistant örneğinden türetilen URL ile elle değiştirin:\n\n{current}\n\n/auth/external/callback yolunu ve ?code=...&state=... gibi tüm sorgu parametrelerini değiştirmeden bırakın, yalnızca şema/sunucu/bağlantı noktası ön ekini yukarıdaki türetilen URL ile değiştirip Enter'a basarak yetkilendirmeyi tamamlayın. Resmi yetkilendirme sayfasına geçmek için Gönder'e tıklayın."
+            }
+        }
+    },
+    "options": {
+        "error": {
+            "auth_error": "Kimlik doğrulama başarısız: {reason}",
+            "invalid_host": "Geçersiz IP adresi veya ana bilgisayar adı. Birden fazla girişi virgül veya boşlukla ayırın."
+        },
+        "abort": {
+            "reauth_started": "Yeniden kimlik doğrulama başlatıldı. Bu pencereyi kapatın ve Haier entegrasyon kartından yetkilendirmeyi tamamlayın."
+        },
+        "step": {
+            "init": {
+                "menu_options": {
+                    "account": "Hesabı güncelle",
+                    "device": "Cihaz Filtresi",
+                    "entity_device_selector": "Varlık Filtresi",
+                    "local_control": "Yerel Ağ (LAN) Denetimi (Deneysel)",
+                    "preferences": "Tercihler"
+                }
+            },
+            "account": {
+                "title": "Hesabı güncelle",
+                "description": "Bir oturum açma yöntemi seçin.",
+                "menu_options": {
+                    "account_oauth": "Resmi yetkilendirme ile yeniden yetkilendir",
+                    "account_phone_login": "Hesap ve parolanızla otomatik belirteç alarak oturum aç (önerilen)",
+                    "account_manual": "Elle girilen bir belirteçle oturum aç (gelişmiş)"
+                }
+            },
+            "account_phone_login": {
+                "title": "Hesabı güncelle",
+                "description": "Haier Smart Home hesabınızın telefon numarasını ve parolasını girin. Parolanız yalnızca bu oturum açma işlemi için kullanılır ve Home Assistant'ta saklanmaz.",
+                "data": {
+                    "phone": "Telefon numarası",
+                    "password": "Parola"
+                }
+            },
+            "account_manual": {
+                "title": "Hesabı güncelle",
+                "description": "İstemci kimliğinizi ve geçerli bir yenileme belirtecini girin.",
+                "data": {
+                    "client_id": "İstemci Kimliği",
+                    "refresh_token": "Yenileme Belirteci",
+                    "app_source": "Belirteç kaynağı"
+                }
+            },
+            "local_control": {
+                "title": "Yerel Ağ (LAN) Denetimi (Deneysel)",
+                "description": "Desteklenen cihazlara yerel ağ üzerinden TCP 56800 (Haier uSS v2) ile doğrudan bağlanın. Desteklenmeyen modeller veya öznitelikler otomatik olarak bulut ağ geçidine döner.",
+                "data": {
+                    "enabled": "Yerel LAN denetimini etkinleştir",
+                    "hosts": "Ek cihaz IP adresleri (isteğe bağlı, virgülle ayrılmış, alt ağlar arası tek noktaya yayın keşfi için)"
+                }
+            },
+            "preferences": {
+                "title": "Tercihler",
+                "description": "Genel entegrasyon seçeneklerini yapılandırın.",
+                "data": {
+                    "default_load_all_entity": "Varsayılan olarak tüm varlıkları yükle",
+                    "ignore_device_offline": "Çevrimdışı cihaz durumunu yoksay (çevrimdışıyken son durumu koru)"
+                }
+            },
+            "device": {
+                "title": "Cihaz Filtresi",
+                "description": "Filtre yöntemi Exclude (Hariç Tut) seçildiğinde listede işaretlenen cihazlar eklenmez; Include (Dahil Et) seçildiğinde ise yalnızca işaretlenen cihazlar eklenir.",
+                "data": {
+                    "filter_method": "Filtre yöntemi",
+                    "target_devices": "Cihaz Listesi"
+                }
+            },
+            "entity_device_selector": {
+                "title": "Cihaz Seç",
+                "description": "Lütfen işlem yapılacak cihazı seçin",
+                "data": {
+                    "target_device": "Hedef Cihaz"
+                }
+            },
+            "entity_filter": {
+                "title": "Varlık Filtresi",
+                "description": "Filtre yöntemi Exclude (Hariç Tut) seçildiğinde listede işaretlenen varlıklar eklenmez; Include (Dahil Et) seçildiğinde ise yalnızca işaretlenen varlıklar eklenir.",
+                "data": {
+                    "device_id": "Hedef cihaz (değiştirmeyin)",
+                    "filter_method": "Filtre yöntemi",
+                    "target_entities": "Varlıklar"
+                }
+            }
+        }
+    },
+    "services": {
+        "send_raw_command": {
+            "name": "Ham komut gönder",
+            "description": "Bir Haier cihaz kimliği kullanarak öznitelikleri değiştirmeden gönderir.",
+            "fields": {
+                "device_id": {
+                    "name": "Haier cihaz kimliği"
+                },
+                "attrs": {
+                    "name": "Öznitelikler"
+                }
+            }
+        }
+    }
+}
