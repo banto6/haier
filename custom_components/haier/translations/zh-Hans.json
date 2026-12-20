@@ -38,6 +38,10 @@
                     "phone": "手机号",
                     "password": "密码"
                 }
+            },
+            "oauth_redirect_hint": {
+                "title": "官方授权（使用登记回调地址）",
+                "description": "海尔服务端只登记了一个回调地址，本次官方授权将强制使用该登记地址：\n\n{required}\n\n即使它与当前 Home Assistant 推导出的访问地址不同，也可以继续授权。\n\n授权完成后，浏览器会自动跳转到上面的登记地址。如果你通过其他地址访问 Home Assistant，请手动把浏览器地址栏中的回调地址改为当前 Home Assistant 推导出的网址：\n\n{current}\n\n请保留 /auth/external/callback 路径以及浏览器自动跳转页面中的 ?code=...&state=... 查询参数不变，只把协议/主机/端口前缀改成上述推导出的网址，修改后回车打开以完成授权。点击“提交”继续打开官方授权页。"
             }
         }
     },

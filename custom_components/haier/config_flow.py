@@ -39,7 +39,7 @@ from .haier import (
 )
 from .haier.oauth2 import (
     HaierOAuth2Implementation,
-    get_redirect_uri,
+    get_derived_redirect_uri,
     is_registered_callback,
     supports_oauth2_login,
 )
@@ -224,6 +224,8 @@ class HaierConfigFlow(
         self._auth_implementation: str = ""
         # 重新认证时指向被修复的原条目，为 None 表示添加新账号
         self._reauth_entry: ConfigEntry | None = None
+        # 实际 HA 访问地址推导出的 OAuth 回调地址（用于提示页手动改写）
+        self._oauth_derived_redirect_uri: str = ""
 
     @property
     def logger(self) -> logging.Logger:
@@ -257,23 +259,24 @@ class HaierConfigFlow(
                 self._ag_client_id = generate_ag_client_id(self._region)
 
         # 海尔只为这个 client_id 注册了一个回调地址，且换 token 时会逐字符比对。
-        # 先用 HA 的对外地址推导一次：不匹配就在这里说清楚，别让用户白跑一趟
-        # 授权页再被 invalid_grant 拒掉。
-        redirect_uri = get_redirect_uri(self.hass)
-        if not is_registered_callback(redirect_uri):
+        # 授权请求和换 token 都强制使用登记地址（get_redirect_uri 固定返回它），
+        # 不再因 HA 对外地址不同而中止。若推导出的实际访问地址与登记值不同，
+        # 先展示提示页，告知用户授权后需要手动把浏览器回调地址改为推导出的网址。
+        derived_redirect_uri = get_derived_redirect_uri(self.hass)
+        if not is_registered_callback(derived_redirect_uri):
             _LOGGER.warning(
-                "oauth redirect mismatch: derived=%s required=%s",
-                redirect_uri,
+                "oauth redirect mismatch: derived=%s required=%s; "
+                "forcing registered callback, manual browser URL rewrite required",
+                derived_redirect_uri,
                 OAUTH2_CALLBACK_URL,
             )
-            return self.async_abort(
-                reason="oauth_redirect_mismatch",
-                description_placeholders={
-                    "current": redirect_uri,
-                    "required": OAUTH2_CALLBACK_URL,
-                },
-            )
+            self._oauth_derived_redirect_uri = derived_redirect_uri
+            return await self.async_step_oauth_redirect_hint()
 
+        return await self._async_start_oauth()
+
+    async def _async_start_oauth(self) -> config_entries.ConfigFlowResult:
+        """注册 OAuth 实现并进入授权页。"""
         implementation = HaierOAuth2Implementation(
             self.hass, self._ag_client_id, self._region
         )
@@ -281,6 +284,22 @@ class HaierConfigFlow(
 
         return await self.async_step_pick_implementation(
             user_input={"implementation": DOMAIN}
+        )
+
+    async def async_step_oauth_redirect_hint(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        """提示将强制使用登记回调地址，并说明授权后如何手动改写回调 URL。"""
+        if user_input is not None:
+            return await self._async_start_oauth()
+
+        return self.async_show_form(
+            step_id="oauth_redirect_hint",
+            data_schema=vol.Schema({}),
+            description_placeholders={
+                "current": self._oauth_derived_redirect_uri,
+                "required": OAUTH2_CALLBACK_URL,
+            },
         )
 
     async def async_oauth_create_entry(

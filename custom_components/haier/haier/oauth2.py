@@ -54,19 +54,20 @@ def supports_oauth2_login() -> bool:
     return _encode_jwt is not None
 
 
-def get_redirect_uri(hass: HomeAssistant) -> str:
-    """按 HA 的对外访问地址动态推导 OAuth 回调地址。
+def get_derived_redirect_uri(hass: HomeAssistant) -> str:
+    """按 HA 的对外访问地址推导 OAuth 回调地址（仅用于提示/手动改写）。
 
     海尔只注册了一个回调值（见 ``OAUTH2_CALLBACK_URL``），且换 token 时会逐字符
-    比对。所以回调地址不能写死成某个主机名：换个部署环境（改端口、换域名、
-    容器里换主机名）就会在 code 换 token 那一步被 ``invalid_grant`` 拒掉。
+    比对。授权请求和 token 交换本身必须使用登记值（见 ``get_redirect_uri``）；
+    本函数仅用于在访问地址与登记值不同时，向用户展示授权完成后应手动改写到的
+    实际 HA 回调地址。
 
-    这里优先用 ``external_url``，没有配置时回落到 HA 探测到的 ``internal_url``
+    优先用 ``external_url``，没有配置时回落到 HA 探测到的 ``internal_url``
     （Home Assistant OS 默认安装就是 ``http://homeassistant.local:8123``），
     两者都拿不到时回落到注册值本身。
 
     :param hass: Home Assistant 实例
-    :return: 完整的回调地址
+    :return: 根据 HA 配置推导出的回调地址
     """
     try:
         base_url = get_url(
@@ -81,6 +82,19 @@ def get_redirect_uri(hass: HomeAssistant) -> str:
         return OAUTH2_CALLBACK_URL
 
     return f"{base_url.rstrip('/')}{OAUTH2_CALLBACK_PATH}"
+
+
+def get_redirect_uri(hass: HomeAssistant) -> str:
+    """返回海尔 OAuth 服务端登记的回调地址。
+
+    本地 workaround：授权请求和 code 换 token 两个阶段都固定发送登记地址，
+    保证服务端逐字符校验通过。若 HA 当前访问地址与登记值不同，配置流会展示
+    提示页，由用户在浏览器授权后手动把自动跳转的 URL 改为
+    ``get_derived_redirect_uri(hass)`` 对应的实际 HA 地址。
+
+    ``hass`` 参数保留以兼容现有调用方。
+    """
+    return OAUTH2_CALLBACK_URL
 
 
 def is_registered_callback(redirect_uri: str) -> bool:

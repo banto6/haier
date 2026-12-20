@@ -38,6 +38,10 @@
                     "phone": "Phone number",
                     "password": "Password"
                 }
+            },
+            "oauth_redirect_hint": {
+                "title": "Official authorization (registered callback)",
+                "description": "Haier registers only one callback address. This official authorization will forcibly use that registered address:\n\n{required}\n\nYou can continue even if it differs from the address derived from this Home Assistant instance.\n\nAfter authorization, the browser will automatically redirect to the registered address above. If you access Home Assistant through another address, manually change the callback URL in the browser address bar to the URL derived from this Home Assistant instance:\n\n{current}\n\nKeep the /auth/external/callback path and all query parameters such as ?code=...&state=... unchanged, only replace the scheme/host/port prefix with the derived URL above, then press Enter to open it and finish authorization. Click Submit to continue to the official authorization page."
             }
         }
     },
