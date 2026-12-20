@@ -257,8 +257,12 @@ class Compact12AcLocalCodec(LocalDeviceCodec):
             "lockStatus": self._bool_str(bool(w9 & 0x8000)),
             "freshAirStatus": self._bool_str(bool(w10 & 0x0001)),
             "rapidMode": self._bool_str(bool(w10 & 0x0002)),
+            "muteStatus": self._bool_str(bool(w10 & 0x0004)),
             "healthyWindUpStatus": self._bool_str(bool(w10 & 0x0008)),
             "healthyWindDownUpStatus": self._bool_str(bool(w10 & 0x0010)),
+            # Observed on KFR-35G/XAB13TU1: bit5 is a screen-off flag (inverse of
+            # cloud screenDisplayStatus); kept explicit until more models confirm it.
+            "screenDisplayStatus": self._bool_str(not bool(w10 & 0x0020)),
         }
         mode = self._MODE.get(w6)
         if mode is not None:
