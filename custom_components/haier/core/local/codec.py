@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 import math
 import struct
 from typing import Any
@@ -48,6 +49,8 @@ class LocalDeviceCodec(ABC):
 
     __slots__ = ()
     name: str = ""
+    # True for codecs whose writes are packed as a read-modify-write group frame.
+    group_write: bool = False
 
     @abstractmethod
     def matches(
@@ -66,6 +69,12 @@ class LocalDeviceCodec(ABC):
     @abstractmethod
     def encode_command(self, attr_name: str, value: Any) -> bytes | None:
         """Encode one cloud attribute write into an EPP frame, or ``None`` for cloud fallback."""
+
+    def encode_group_command(
+        self, attributes: Mapping[str, Any], status_data: bytes | None
+    ) -> bytes | None:
+        """Encode a batch of writes from a live EPP status frame, or ``None`` to fall back."""
+        return None
 
 
 class Lhpa200LocalCodec(LocalDeviceCodec):
@@ -177,21 +186,35 @@ class Lhpa200LocalCodec(LocalDeviceCodec):
 
 
 class Compact12AcLocalCodec(LocalDeviceCodec):
-    """Read-only compact-12 AC codec validated on KFR-35G/XAB13TU1 (117-byte report).
+    """Compact-12 AC codec validated on KFR-35G/XAB13TU1 (117-byte report).
 
     The compact-12 layout is a 12-word (24-byte) big-endian status report identified
-    by uPlusId/wifi_type ``00000000000000008080000000041410``.  This initial codec
-    intentionally decodes state only: ``encode_command`` returns ``None`` so all
-    control writes stay on the cloud path until each write is validated separately.
+    by uPlusId/wifi_type ``00000000000000008080000000041410``.  Status display is
+    read-only decoded from ``6D01``; writes are a read-modify-write ``4D5F`` group
+    frame seeded from the live status data supplied by the session.
     """
 
     __slots__ = ()
     name = "compact12_ac"
+    group_write = True
     _PRODUCT_NAMES = frozenset({"kfr-35g/xab13tu1 室内机总成"})
     _PRODUCT_CODES = frozenset({"aaabv5007"})
     _WIFI_TYPES = frozenset({"00000000000000008080000000041410"})
+    _GROUP_CMD = b"\x4d\x5f"
+    _STATUS_CMDS = (EPP_RPT_STATUS, b"\x6d\x5f")
     _MODE = {0: "0", 1: "1", 2: "4", 3: "6", 4: "2"}  # auto/cool/heat/fan_only/dry
     _FAN = {0: "1", 1: "2", 2: "3", 3: "5"}  # high/medium/low/auto
+    _GROUP_WRITE_KEYS = frozenset(
+        {
+            "onOffStatus",
+            "operationMode",
+            "windSpeed",
+            "windDirectionVertical",
+            "windDirectionHorizontal",
+            "targetTemperature",
+            "humanSensingStatus",
+        }
+    )
 
     def matches(
         self,
@@ -215,7 +238,7 @@ class Compact12AcLocalCodec(LocalDeviceCodec):
     def decode_epp(self, frame_type: int, cmd: bytes, data: bytes) -> dict[str, Any] | None:
         if frame_type == EPP_FRAME_TYPE_REFUSED or cmd == EPP_RPT_ALARM:
             return None
-        if cmd != EPP_RPT_STATUS or len(data) != 24:
+        if cmd not in self._STATUS_CMDS or len(data) != 24:
             return None
 
         words = [int.from_bytes(data[i : i + 2], "big") for i in range(0, 24, 2)]
@@ -286,8 +309,140 @@ class Compact12AcLocalCodec(LocalDeviceCodec):
         return self.decode_epp(*parts)
 
     def encode_command(self, attr_name: str, value: Any) -> bytes | None:
-        # Read-only stage: intentionally keep every write on the cloud fallback path.
+        # Single-attribute calls have no live status baseline; use encode_group_command().
         return None
+
+    @staticmethod
+    def _set_word_field(
+        words: bytearray, word_number: int, bit: int, length: int, value: int
+    ) -> None:
+        offset = (word_number - 1) * 2
+        if offset + 1 >= len(words):
+            raise HaierLocalProtocolError(
+                f"word {word_number} outside compact-12 12-word array"
+            )
+        word = (words[offset] << 8) | words[offset + 1]
+        mask = ((1 << length) - 1) << bit
+        word = (word & ~mask) | ((value << bit) & mask)
+        words[offset] = (word >> 8) & 0xFF
+        words[offset + 1] = word & 0xFF
+
+    @staticmethod
+    def _enum_text(value: Any, attr_name: str) -> str:
+        if isinstance(value, bool):
+            raise HaierLocalProtocolError(
+                f"invalid {attr_name} value: {value!r}"
+            )
+        if isinstance(value, float):
+            if not math.isfinite(value) or not value.is_integer():
+                raise HaierLocalProtocolError(
+                    f"invalid {attr_name} value: {value!r}"
+                )
+            return str(int(value))
+        text = str(value).strip()
+        if not text:
+            raise HaierLocalProtocolError(f"invalid {attr_name} value: {value!r}")
+        return text
+
+    def encode_group_command(
+        self, attributes: Mapping[str, Any], status_data: bytes | None
+    ) -> bytes | None:
+        if not isinstance(attributes, Mapping) or not attributes:
+            return None
+        if status_data is None or len(status_data) != 24:
+            return None
+        if self.decode_epp(0x06, EPP_RPT_STATUS, bytes(status_data)) is None:
+            return None
+
+        words = bytearray(status_data)
+        for attr_name, value in attributes.items():
+            if attr_name not in self._GROUP_WRITE_KEYS:
+                return None
+
+            if attr_name == "onOffStatus":
+                raw = 1 if _parse_bool(value) else 0
+                self._set_word_field(words, 9, 0, 1, raw)
+            elif attr_name == "operationMode":
+                mode_map = {v: k for k, v in self._MODE.items()}
+                code = mode_map.get(self._enum_text(value, attr_name))
+                if code is None:
+                    raise HaierLocalProtocolError(
+                        f"unsupported operationMode value: {value!r}"
+                    )
+                self._set_word_field(words, 6, 0, 16, code)
+            elif attr_name == "windSpeed":
+                fan_map = {v: k for k, v in self._FAN.items()}
+                code = fan_map.get(self._enum_text(value, attr_name))
+                if code is None:
+                    raise HaierLocalProtocolError(
+                        f"unsupported windSpeed value: {value!r}"
+                    )
+                self._set_word_field(words, 7, 0, 16, code)
+            elif attr_name == "windDirectionVertical":
+                if isinstance(value, bool):
+                    raw = 1 if value else 0
+                else:
+                    text = self._enum_text(value, attr_name)
+                    if text == "0":
+                        raw = 0
+                    elif text == "8":
+                        raw = 1
+                    else:
+                        raise HaierLocalProtocolError(
+                            f"unsupported windDirectionVertical value: {value!r}"
+                        )
+                self._set_word_field(words, 8, 0, 1, raw)
+            elif attr_name == "windDirectionHorizontal":
+                if isinstance(value, bool):
+                    raw = 1 if value else 0
+                else:
+                    text = self._enum_text(value, attr_name)
+                    if text == "0":
+                        raw = 0
+                    elif text == "7":
+                        raw = 1
+                    else:
+                        raise HaierLocalProtocolError(
+                            f"unsupported windDirectionHorizontal value: {value!r}"
+                        )
+                self._set_word_field(words, 8, 1, 1, raw)
+            elif attr_name == "targetTemperature":
+                if isinstance(value, bool):
+                    raise HaierLocalProtocolError(
+                        f"invalid targetTemperature value: {value!r}"
+                    )
+                try:
+                    temp_f = float(value)
+                except (TypeError, ValueError) as err:
+                    raise HaierLocalProtocolError(
+                        f"invalid targetTemperature value: {value!r}"
+                    ) from err
+                if not math.isfinite(temp_f):
+                    raise HaierLocalProtocolError(
+                        f"invalid targetTemperature value: {value!r}"
+                    )
+                temp_i = int(round(temp_f))
+                if abs(temp_f - temp_i) > 1e-6 or not (16 <= temp_i <= 30):
+                    raise HaierLocalProtocolError(
+                        f"unsupported targetTemperature value: {value!r}"
+                    )
+                self._set_word_field(words, 12, 0, 16, temp_i - 16)
+            elif attr_name == "humanSensingStatus":
+                if isinstance(value, bool):
+                    raw = 1 if value else 0
+                else:
+                    text = self._enum_text(value, attr_name)
+                    if text == "0":
+                        raw = 0
+                    elif text == "3":
+                        raw = 1
+                    else:
+                        raise HaierLocalProtocolError(
+                            f"unsupported humanSensingStatus value: {value!r}"
+                        )
+                self._set_word_field(words, 9, 12, 1, raw)
+
+        return build_epp_frame(EPP_FRAME_TYPE_CTRL, self._GROUP_CMD, bytes(words))
 
 
 LOCAL_CODECS: list[LocalDeviceCodec] = [

@@ -493,6 +493,36 @@ class HaierLocalGateway:
         if entry is None or not entry.session.connected:
             return dict(attributes)
 
+        if getattr(entry.codec, "group_write", False):
+            # Read-modify-write: fetch fresh status from the live session before
+            # building the group frame; never seed from stale cloud/local cache.
+            fresh_status = await entry.session.async_read_status_data()
+            if fresh_status is None:
+                return dict(attributes)
+            try:
+                frame = entry.codec.encode_group_command(attributes, fresh_status)
+            except (ValueError, TypeError, OverflowError, HaierLocalProtocolError) as err:
+                _LOGGER.debug(
+                    "Local codec %s rejected group control %r for %s (%s); falling back to cloud",
+                    entry.codec.name,
+                    attributes,
+                    device_id,
+                    err,
+                )
+                return dict(attributes)
+            if frame is None:
+                return dict(attributes)
+            try:
+                await entry.session.send_epp(frame)
+            except (TimeoutError, HaierLocalProtocolError, OSError) as err:
+                _LOGGER.warning(
+                    "Local uSS group command failed for %s (%s); falling back to cloud",
+                    device_id,
+                    err,
+                )
+                return dict(attributes)
+            return {}
+
         encoded: list[tuple[str, Any, bytes]] = []
         for attr_name, value in attributes.items():
             try:

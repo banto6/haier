@@ -21,6 +21,7 @@ from .protocol import (
     EPP_FRAME_TYPE_REFUSED,
     EPP_FRAME_TYPE_REPORT,
     EPP_FRAME_TYPE_RESP,
+    EPP_RPT_STATUS,
     FLAG_BIZ_ENCRYPTED,
     INFO_BIZ,
     INFO_HEARTBEAT,
@@ -138,6 +139,8 @@ class HaierUssSession:
         "_connected",
         "_attrs",
         "_attr_keys",
+        "_last_status_data",
+        "_status_fut",
         "_localkey_version",
         "_last_rtt_ms",
         "_last_error",
@@ -217,6 +220,8 @@ class HaierUssSession:
         self._connected = False
         self._attrs: dict[str, Any] = {}
         self._attr_keys: frozenset[str] = frozenset()
+        self._last_status_data: bytes | None = None
+        self._status_fut: asyncio.Future[bytes] | None = None
         self._localkey_version = 0
         self._last_rtt_ms: float | None = None
         self._last_error: Exception | None = None
@@ -267,6 +272,11 @@ class HaierUssSession:
         return self._attr_keys
 
     @property
+    def last_status_data(self) -> bytes | None:
+        """Raw EPP status payload from the latest live status frame, if any."""
+        return self._last_status_data
+
+    @property
     def localkey_version(self) -> int:
         return self._localkey_version
 
@@ -288,6 +298,7 @@ class HaierUssSession:
         """Close the persistent session and stop background reconnects."""
         self._stopped = True
         self._connected = False
+        self._last_status_data = None
         self._last_error = None
         self._ready_ev.clear()
         tasks = [t for t in (self._ka_task, self._task) if t is not None and not t.done()]
@@ -338,6 +349,8 @@ class HaierUssSession:
     def _fail_waiters(self, err: Exception) -> None:
         if self._cmd_fut is not None and not self._cmd_fut.done():
             self._cmd_fut.set_exception(err)
+        if self._status_fut is not None and not self._status_fut.done():
+            self._status_fut.set_exception(err)
         for fut in self._hb_pending.values():
             if not fut.done():
                 fut.set_exception(err)
@@ -449,6 +462,31 @@ class HaierUssSession:
                     self._cmd_fut = None
                 _consume_future_exception(fut)
 
+    async def async_read_status_data(self, *, timeout: float | None = None) -> bytes | None:
+        """Send a read-only 4D01 query and return the fresh EPP status payload.
+
+        Used as the read step of a read-modify-write group control so stale cached
+        state is never used as the baseline.  Returns ``None`` on timeout or error.
+        """
+        if self._stopped or not self._connected or self._writer is None:
+            return None
+        op_timeout = max(0.3, float(self.timeout if timeout is None else timeout))
+        async with self._cmd_lock:
+            if self._stopped or not self._connected or self._writer is None:
+                return None
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[bytes] = loop.create_future()
+            self._status_fut = fut
+            try:
+                await self._send_biz_epp(_EPP_GET_ALL_FRAME)
+                return await asyncio.wait_for(fut, timeout=op_timeout)
+            except (TimeoutError, HaierLocalProtocolError, OSError):
+                return None
+            finally:
+                if self._status_fut is fut:
+                    self._status_fut = None
+                _consume_future_exception(fut)
+
     async def _query_4d01(self) -> bool:
         async with self._cmd_lock:
             if self._stopped or not self._connected or self._writer is None:
@@ -537,6 +575,15 @@ class HaierUssSession:
                             HaierLocalProtocolError("haier appliance refused outbound command")
                         )
                     continue
+                if (
+                    parts is not None
+                    and parts[1] in (EPP_RPT_STATUS, b"\x6d\x5f")
+                ):
+                    raw_status = bytes(parts[2])
+                    self._last_status_data = raw_status
+                    status_fut = self._status_fut
+                    if status_fut is not None and not status_fut.done():
+                        status_fut.set_result(raw_status)
                 try:
                     if parts is not None and self._decode_epp is not None:
                         decoded = self._decode_epp(*parts)
@@ -694,6 +741,7 @@ class HaierUssSession:
                             await self._ka_task
                     self._ka_task = None
                     self._connected = False
+                    self._last_status_data = None
                     self._fail_waiters(err_out or HaierLocalProtocolError("haier uSS session disconnected"))
                     await self._close_writer()
                     self._session_id = 0

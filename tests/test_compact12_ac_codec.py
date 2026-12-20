@@ -175,6 +175,99 @@ def test_compact12_rejects_wrong_frame_or_length():
         ("getAllProperty", "getAllProperty"),
     ],
 )
-def test_compact12_codec_writes_stay_on_cloud(attr_name, value):
+def test_compact12_codec_single_attribute_encode_requires_group_baseline(attr_name, value):
     codec = codec_mod.Compact12AcLocalCodec()
     assert codec.encode_command(attr_name, value) is None
+
+
+def test_compact12_group_write_read_modify_write_batch():
+    codec = codec_mod.Compact12AcLocalCodec()
+    baseline = bytes.fromhex(_CAPTURED_FRAME_HEX)
+    original = bytes(baseline)
+    frame = codec.encode_group_command(
+        {
+            "onOffStatus": True,
+            "targetTemperature": "28",
+            "operationMode": "1",
+            "windSpeed": "5",
+            "windDirectionVertical": "8",
+            "windDirectionHorizontal": "7",
+            "humanSensingStatus": "3",
+        },
+        baseline,
+    )
+    assert frame is not None
+    assert baseline == original  # read-modify-write must not mutate the input
+    parts = protocol.epp_frame_parts(frame)
+    assert parts is not None
+    frame_type, cmd, data = parts
+    assert frame_type == 0x01
+    assert cmd == b"\x4d\x5f"
+    assert len(data) == 24
+    expected_words = [16, 0, 127, 0, 0, 1, 3, 3, 0x1001, 0x0010, 0, 12]
+    assert data == struct.pack(">12H", *expected_words)
+    assert frame == protocol.build_epp_frame(0x01, b"\x4d\x5f", data)
+
+    decoded = codec.decode_epp(0x06, protocol.EPP_RPT_STATUS, data)
+    assert decoded is not None
+    assert decoded["onOffStatus"] == "true"
+    assert decoded["targetTemperature"] == "28"
+    assert decoded["operationMode"] == "1"
+    assert decoded["windSpeed"] == "5"
+    assert decoded["windDirectionVertical"] == "8"
+    assert decoded["windDirectionHorizontal"] == "7"
+    assert decoded["humanSensingStatus"] == "3"
+    # Untouched baseline fields preserved (indoor temp, healthy down, screen, etc.)
+    assert decoded["indoorTemperature"] == "16"
+    assert decoded["healthyWindDownUpStatus"] == "true"
+    assert decoded["screenDisplayStatus"] == "true"
+    assert decoded["muteStatus"] == "false"
+
+
+def test_compact12_group_write_single_change_preserves_other_words():
+    codec = codec_mod.Compact12AcLocalCodec()
+    baseline = bytes.fromhex(_CAPTURED_FRAME_HEX)
+    frame = codec.encode_group_command({"onOffStatus": "true"}, baseline)
+    assert frame is not None
+    parts = protocol.epp_frame_parts(frame)
+    assert parts is not None
+    expected = bytearray(baseline)
+    expected[16:18] = struct.pack(">H", 0x0001)  # word 9 bit0
+    assert parts[2] == bytes(expected)
+
+
+def test_compact12_group_write_rejects_unsupported_or_invalid():
+    codec = codec_mod.Compact12AcLocalCodec()
+    baseline = bytes.fromhex(_CAPTURED_FRAME_HEX)
+    # Unsupported attribute -> None for atomic cloud fallback
+    assert codec.encode_group_command({"randomAttr": 1}, baseline) is None
+    # Mixed supported/unsupported -> None (never partial local write)
+    assert codec.encode_group_command({"onOffStatus": True, "randomAttr": 1}, baseline) is None
+    # Missing/invalid baseline -> None
+    assert codec.encode_group_command({"onOffStatus": True}, None) is None
+    assert codec.encode_group_command({"onOffStatus": True}, b"\x00" * 23) is None
+    # Implausible indoor temperature baseline -> refused (not a real status frame)
+    assert codec.encode_group_command({"onOffStatus": True}, _words({1: 99})) is None
+    # Invalid values are refused
+    with pytest.raises(protocol.HaierLocalProtocolError):
+        codec.encode_group_command({"targetTemperature": "31"}, baseline)
+    with pytest.raises(protocol.HaierLocalProtocolError):
+        codec.encode_group_command({"targetTemperature": "26.5"}, baseline)
+    with pytest.raises(protocol.HaierLocalProtocolError):
+        codec.encode_group_command({"operationMode": "9"}, baseline)
+    with pytest.raises(protocol.HaierLocalProtocolError):
+        codec.encode_group_command({"windSpeed": "9"}, baseline)
+    with pytest.raises(protocol.HaierLocalProtocolError):
+        codec.encode_group_command({"windDirectionVertical": "7"}, baseline)
+    with pytest.raises(protocol.HaierLocalProtocolError):
+        codec.encode_group_command({"windDirectionHorizontal": "8"}, baseline)
+    with pytest.raises(protocol.HaierLocalProtocolError):
+        codec.encode_group_command({"humanSensingStatus": "2"}, baseline)
+
+
+def test_compact12_decode_accepts_6d5f_status_alias():
+    codec = codec_mod.Compact12AcLocalCodec()
+    data = bytes.fromhex(_CAPTURED_FRAME_HEX)
+    assert codec.decode_epp(0x06, b"\x6d\x5f", data) == codec.decode_epp(
+        0x06, protocol.EPP_RPT_STATUS, data
+    )
