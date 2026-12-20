@@ -176,8 +176,114 @@ class Lhpa200LocalCodec(LocalDeviceCodec):
         return None
 
 
+class Compact12AcLocalCodec(LocalDeviceCodec):
+    """Read-only compact-12 AC codec validated on KFR-35G/XAB13TU1 (117-byte report).
+
+    The compact-12 layout is a 12-word (24-byte) big-endian status report identified
+    by uPlusId/wifi_type ``00000000000000008080000000041410``.  This initial codec
+    intentionally decodes state only: ``encode_command`` returns ``None`` so all
+    control writes stay on the cloud path until each write is validated separately.
+    """
+
+    __slots__ = ()
+    name = "compact12_ac"
+    _PRODUCT_NAMES = frozenset({"kfr-35g/xab13tu1 室内机总成"})
+    _PRODUCT_CODES = frozenset({"aaabv5007"})
+    _WIFI_TYPES = frozenset({"00000000000000008080000000041410"})
+    _MODE = {0: "0", 1: "1", 2: "4", 3: "6", 4: "2"}  # auto/cool/heat/fan_only/dry
+    _FAN = {0: "1", 1: "2", 2: "3", 3: "5"}  # high/medium/low/auto
+
+    def matches(
+        self,
+        product_name: str | None,
+        product_code: str | None = None,
+        device_type: str | None = None,
+        wifi_type: str | None = None,
+    ) -> bool:
+        if product_name and product_name.strip().lower() in self._PRODUCT_NAMES:
+            return True
+        if product_code and product_code.strip().lower() in self._PRODUCT_CODES:
+            return True
+        if wifi_type and wifi_type.strip().lower() in self._WIFI_TYPES:
+            return True
+        return False
+
+    @staticmethod
+    def _bool_str(flag: bool) -> str:
+        return "true" if flag else "false"
+
+    def decode_epp(self, frame_type: int, cmd: bytes, data: bytes) -> dict[str, Any] | None:
+        if frame_type == EPP_FRAME_TYPE_REFUSED or cmd == EPP_RPT_ALARM:
+            return None
+        if cmd != EPP_RPT_STATUS or len(data) != 24:
+            return None
+
+        words = [int.from_bytes(data[i : i + 2], "big") for i in range(0, 24, 2)]
+        # Keep the 1-based compact-12 word numbering intact: words 2-5 (outdoor
+        # temperature/air-quality raw, input power raw, PM raw, and reserved)
+        # are not exposed as cloud attributes, so mark them with a leading "_".
+        (
+            w1,
+            _w2,
+            _w3,
+            _w4,
+            _w5,
+            w6,
+            w7,
+            w8,
+            w9,
+            w10,
+            w11,
+            w12,
+        ) = words
+
+        indoor = w1
+        target = w12 + 16
+        if not (0 <= indoor <= 60 and 16 <= target <= 30):
+            return None
+
+        out: dict[str, Any] = {
+            "onOffStatus": self._bool_str(bool(w9 & 0x0001)),
+            "targetTemperature": str(target),
+            "indoorTemperature": str(indoor),
+            "windDirectionVertical": "8" if (w8 & 0x0001) else "0",
+            "windDirectionHorizontal": "7" if (w8 & 0x0002) else "0",
+            "electricHeatingStatus": self._bool_str(bool(w9 & 0x0002)),
+            "selfCleaningStatus": self._bool_str(bool(w9 & 0x0004)),
+            "healthMode": self._bool_str(bool(w9 & 0x0008)),
+            "humanSensingStatus": "3" if (w9 & 0x1000) else "0",
+            "cloudControlStatus": self._bool_str(bool(w9 & 0x2000)),
+            "sleepCurveStatus": self._bool_str(bool(w9 & 0x4000)),
+            "lockStatus": self._bool_str(bool(w9 & 0x8000)),
+            "freshAirStatus": self._bool_str(bool(w10 & 0x0001)),
+            "healthyWindUpStatus": self._bool_str(bool(w10 & 0x0008)),
+            "healthyWindDownUpStatus": self._bool_str(bool(w10 & 0x0010)),
+        }
+        mode = self._MODE.get(w6)
+        if mode is not None:
+            out["operationMode"] = mode
+        fan = self._FAN.get(w7)
+        if fan is not None:
+            out["windSpeed"] = fan
+        target_humidity = (w11 >> 8) & 0xFF
+        if 0 <= target_humidity <= 100:
+            out["targetHumidity"] = str(target_humidity)
+        return out
+
+    def decode_status(self, blob: bytes) -> dict[str, Any] | None:
+        parts = epp_frame_parts(blob)
+        if parts is None:
+            return None
+        return self.decode_epp(*parts)
+
+    def encode_command(self, attr_name: str, value: Any) -> bytes | None:
+        # Read-only stage: intentionally keep every write on the cloud fallback path.
+        return None
+
+
 LOCAL_CODECS: list[LocalDeviceCodec] = [
     Lhpa200LocalCodec(),
+    Compact12AcLocalCodec(),
 ]
 
 
