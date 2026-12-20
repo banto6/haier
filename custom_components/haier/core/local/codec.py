@@ -256,6 +256,7 @@ class Compact12AcLocalCodec(LocalDeviceCodec):
             "sleepCurveStatus": self._bool_str(bool(w9 & 0x4000)),
             "lockStatus": self._bool_str(bool(w9 & 0x8000)),
             "freshAirStatus": self._bool_str(bool(w10 & 0x0001)),
+            "rapidMode": self._bool_str(bool(w10 & 0x0002)),
             "healthyWindUpStatus": self._bool_str(bool(w10 & 0x0008)),
             "healthyWindDownUpStatus": self._bool_str(bool(w10 & 0x0010)),
         }

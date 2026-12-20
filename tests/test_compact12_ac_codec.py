@@ -52,6 +52,7 @@ _EXPECTED_CAPTURED = {
     "sleepCurveStatus": "false",
     "lockStatus": "false",
     "freshAirStatus": "false",
+    "rapidMode": "false",
     "healthyWindUpStatus": "false",
     "healthyWindDownUpStatus": "true",
     "targetHumidity": "0",
@@ -96,7 +97,6 @@ def test_compact12_decode_captured_frame_matches_cloud_snapshot():
         assert decoded[key] == value, key
     # Capability flags / unverified fields must not be exposed as state.
     assert "screenDisplayStatus" not in decoded
-    assert "rapidMode" not in decoded
     assert "muteStatus" not in decoded
     assert "energySavingStatus" not in decoded
     assert "tempUnit" not in decoded
@@ -124,7 +124,7 @@ def test_compact12_decode_synthetic_modes_fans_swings_flags():
             7: 3,
             8: 3,
             9: 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x1000 | 0x2000 | 0x4000 | 0x8000,
-            10: 0x0001 | 0x0008 | 0x0010,
+            10: 0x0001 | 0x0002 | 0x0008 | 0x0010,
             11: (42 << 8) | 55,
         }
     )
@@ -142,6 +142,7 @@ def test_compact12_decode_synthetic_modes_fans_swings_flags():
     assert decoded["sleepCurveStatus"] == "true"
     assert decoded["lockStatus"] == "true"
     assert decoded["freshAirStatus"] == "true"
+    assert decoded["rapidMode"] == "true"
     assert decoded["healthyWindUpStatus"] == "true"
     assert decoded["healthyWindDownUpStatus"] == "true"
     assert decoded["targetHumidity"] == "42"
