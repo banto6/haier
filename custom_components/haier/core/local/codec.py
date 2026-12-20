@@ -76,6 +76,15 @@ class LocalDeviceCodec(ABC):
         """Encode a batch of writes from a live EPP status frame, or ``None`` to fall back."""
         return None
 
+    def group_write_matches(
+        self,
+        attributes: Mapping[str, Any],
+        expected_frame: bytes,
+        status_data: bytes | None,
+    ) -> bool:
+        """Return whether a fresh status read reflects the sent group command."""
+        return True
+
 
 class Lhpa200LocalCodec(LocalDeviceCodec):
     """Verified EPP 6D01/5Dxx codec for Haier LHPA200-1.0HU1 air-source heat-pump water heater."""
@@ -443,6 +452,28 @@ class Compact12AcLocalCodec(LocalDeviceCodec):
                 self._set_word_field(words, 9, 12, 1, raw)
 
         return build_epp_frame(EPP_FRAME_TYPE_CTRL, self._GROUP_CMD, bytes(words))
+
+    def group_write_matches(
+        self,
+        attributes: Mapping[str, Any],
+        expected_frame: bytes,
+        status_data: bytes | None,
+    ) -> bool:
+        if not isinstance(attributes, Mapping) or not attributes:
+            return False
+        if status_data is None or len(status_data) != 24:
+            return False
+        parts = epp_frame_parts(expected_frame)
+        if parts is None or parts[1] != self._GROUP_CMD or len(parts[2]) != 24:
+            return False
+        actual = self.decode_epp(0x06, EPP_RPT_STATUS, status_data)
+        expected = self.decode_epp(0x06, EPP_RPT_STATUS, parts[2])
+        if actual is None or expected is None:
+            return False
+        return all(
+            key in expected and actual.get(key) == expected.get(key)
+            for key in attributes
+        )
 
 
 LOCAL_CODECS: list[LocalDeviceCodec] = [

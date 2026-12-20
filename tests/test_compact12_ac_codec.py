@@ -271,3 +271,17 @@ def test_compact12_decode_accepts_6d5f_status_alias():
     assert codec.decode_epp(0x06, b"\x6d\x5f", data) == codec.decode_epp(
         0x06, protocol.EPP_RPT_STATUS, data
     )
+
+
+def test_compact12_group_write_matches_fresh_status():
+    codec = codec_mod.Compact12AcLocalCodec()
+    baseline = bytes.fromhex(_CAPTURED_FRAME_HEX)
+    attrs = {"onOffStatus": True, "targetTemperature": "27"}
+    frame = codec.encode_group_command(attrs, baseline)
+    assert frame is not None
+    after = bytearray(baseline)
+    after[16:18] = struct.pack(">H", 0x0001)  # word 9 bit0
+    after[22:24] = struct.pack(">H", 11)  # word 12: 16 + 11 = 27
+    assert codec.group_write_matches(attrs, frame, bytes(after)) is True
+    assert codec.group_write_matches(attrs, frame, baseline) is False
+    assert codec.group_write_matches(attrs, frame, None) is False
