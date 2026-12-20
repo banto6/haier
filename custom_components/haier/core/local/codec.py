@@ -251,6 +251,10 @@ class Compact12AcLocalCodec(LocalDeviceCodec):
             "electricHeatingStatus": self._bool_str(bool(w9 & 0x0002)),
             "selfCleaningStatus": self._bool_str(bool(w9 & 0x0004)),
             "healthMode": self._bool_str(bool(w9 & 0x0008)),
+            # Pending positive-state validation on KFR-35G/XAB13TU1 (public compact-12 map).
+            "humidificationStatus": self._bool_str(bool(w9 & 0x0040)),
+            "energySavingStatus": self._bool_str(bool(w9 & 0x0400)),
+            "tempUnit": "2" if (w9 & 0x0800) else "1",
             "humanSensingStatus": "3" if (w9 & 0x1000) else "0",
             "cloudControlStatus": self._bool_str(bool(w9 & 0x2000)),
             "sleepCurveStatus": self._bool_str(bool(w9 & 0x4000)),

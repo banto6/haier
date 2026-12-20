@@ -47,6 +47,9 @@ _EXPECTED_CAPTURED = {
     "electricHeatingStatus": "false",
     "selfCleaningStatus": "false",
     "healthMode": "false",
+    "humidificationStatus": "false",
+    "energySavingStatus": "false",
+    "tempUnit": "1",
     "humanSensingStatus": "0",
     "cloudControlStatus": "false",
     "sleepCurveStatus": "false",
@@ -97,9 +100,8 @@ def test_compact12_decode_captured_frame_matches_cloud_snapshot():
     assert decoded is not None
     for key, value in _EXPECTED_CAPTURED.items():
         assert decoded[key] == value, key
-    # Capability/unknown fields must not be exposed as state.
-    assert "energySavingStatus" not in decoded
-    assert "tempUnit" not in decoded
+    # echoStatus has no known compact-12 bit mapping yet.
+    assert "echoStatus" not in decoded
 
 
 def test_compact12_decode_status_from_full_cae_blob():
@@ -123,7 +125,7 @@ def test_compact12_decode_synthetic_modes_fans_swings_flags():
             6: 2,
             7: 3,
             8: 3,
-            9: 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x1000 | 0x2000 | 0x4000 | 0x8000,
+            9: 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0040 | 0x0400 | 0x0800 | 0x1000 | 0x2000 | 0x4000 | 0x8000,
             10: 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010,
             11: (42 << 8) | 55,
         }
@@ -137,6 +139,9 @@ def test_compact12_decode_synthetic_modes_fans_swings_flags():
     assert decoded["electricHeatingStatus"] == "true"
     assert decoded["selfCleaningStatus"] == "true"
     assert decoded["healthMode"] == "true"
+    assert decoded["humidificationStatus"] == "true"
+    assert decoded["energySavingStatus"] == "true"
+    assert decoded["tempUnit"] == "2"
     assert decoded["humanSensingStatus"] == "3"
     assert decoded["cloudControlStatus"] == "true"
     assert decoded["sleepCurveStatus"] == "true"
