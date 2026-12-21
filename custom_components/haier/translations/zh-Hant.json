@@ -1,0 +1,148 @@
+{
+    "config": {
+        "error": {
+            "auth_error": "驗證失敗：{reason}"
+        },
+        "abort": {
+            "get_access_token_error": "無法取得有效的存取權杖",
+            "auth_implementation_unset": "尚未設定授權實作",
+            "oauth_token_error": "OAuth 授權處理失敗",
+            "oauth_redirect_mismatch": "無法使用網頁登入：海爾只接受回呼網址 {required}，但根據此 Home Assistant 推算出的回呼網址是 {current}。請到「設定 > 系統 > 網路」把 external_url 設成相符的位址後再試一次，或改用帳號密碼登入。",
+            "reauth_successful": "重新驗證成功。",
+            "already_configured": "這個帳號已經設定過了。若要重新授權，請先到「設定 > 裝置與服務」移除原有的 Haier 整合。",
+            "oauth_unsupported_ha_version": "這個版本的 Home Assistant 沒有網頁授權需要的輔助功能，請改用帳號密碼登入，或手動輸入權杖。"
+        },
+        "step": {
+            "user": {
+                "title": "連線至海爾",
+                "description": "請選擇登入方式。",
+                "menu_options": {
+                    "oauth": "透過官方授權頁登入以取得權杖（建議）",
+                    "phone_login": "用帳號密碼自動取得權杖並登入（建議）",
+                    "manual": "手動輸入權杖登入（進階）"
+                }
+            },
+            "manual": {
+                "data": {
+                    "client_id": "Client ID",
+                    "refresh_token": "Refresh Token",
+                    "app_source": "權杖來源"
+                },
+                "description": "請輸入 Client ID 與有效的 Refresh Token。",
+                "title": "連線至海爾"
+            },
+            "phone_login": {
+                "title": "連線至海爾",
+                "description": "請輸入海爾智家帳號的手機號碼與密碼。密碼只用於這次登入，不會儲存在 Home Assistant。",
+                "data": {
+                    "phone": "手機號碼",
+                    "password": "密碼"
+                }
+            },
+            "oauth_redirect_hint": {
+                "title": "官方授權（使用已登記的回呼網址）",
+                "description": "海爾只登記了一個回呼網址，這次官方授權會強制使用這個已登記的網址：\n\n{required}\n\n即使它和根據此 Home Assistant 推算出的網址不同，也可以繼續授權。\n\n授權完成後，瀏覽器會自動轉到上面那個已登記的網址。如果你是透過其他網址連到 Home Assistant，請手動把瀏覽器網址列中的回呼網址改成根據此 Home Assistant 推算出的網址：\n\n{current}\n\n/auth/external/callback 路徑和 ?code=...&state=... 等查詢參數都要保持不變，只把前面的通訊協定／主機／連接埠換成上面推算出的網址，再按 Enter 開啟即可完成授權。按「傳送」繼續前往官方授權頁。"
+            }
+        }
+    },
+    "options": {
+        "error": {
+            "auth_error": "驗證失敗：{reason}",
+            "invalid_host": "IP 位址或主機名稱無效。多個位址請用逗號或空格分隔。"
+        },
+        "abort": {
+            "reauth_started": "已開始重新驗證。請關閉這個對話框，到 Haier 整合的卡片上完成授權。"
+        },
+        "step": {
+            "init": {
+                "menu_options": {
+                    "account": "更新帳號",
+                    "device": "裝置篩選",
+                    "entity_device_selector": "實體篩選",
+                    "local_control": "區域網路本機控制（實驗性）",
+                    "preferences": "偏好設定"
+                }
+            },
+            "account": {
+                "title": "更新帳號",
+                "description": "請選擇登入方式。",
+                "menu_options": {
+                    "account_oauth": "透過官方授權頁重新授權",
+                    "account_phone_login": "用帳號密碼自動取得權杖並登入（建議）",
+                    "account_manual": "手動輸入權杖登入（進階）"
+                }
+            },
+            "account_phone_login": {
+                "title": "更新帳號",
+                "description": "請輸入海爾智家帳號的手機號碼與密碼。密碼只用於這次登入，不會儲存在 Home Assistant。",
+                "data": {
+                    "phone": "手機號碼",
+                    "password": "密碼"
+                }
+            },
+            "account_manual": {
+                "title": "更新帳號",
+                "description": "請輸入 Client ID 與有效的 Refresh Token。",
+                "data": {
+                    "client_id": "Client ID",
+                    "refresh_token": "Refresh Token",
+                    "app_source": "權杖來源"
+                }
+            },
+            "local_control": {
+                "title": "區域網路本機控制（實驗性）",
+                "description": "透過區域網路 TCP 56800（海爾 uSS v2 協定）直接連線到支援的家電。不支援的機型或屬性會自動改走雲端閘道。",
+                "data": {
+                    "enabled": "啟用區域網路本機控制",
+                    "hosts": "額外的家電 IP（選填，以逗號分隔，用於跨網段的單點傳播探索）"
+                }
+            },
+            "preferences": {
+                "title": "偏好設定",
+                "description": "設定整合的常用選項。",
+                "data": {
+                    "default_load_all_entity": "預設載入所有實體",
+                    "ignore_device_offline": "忽略裝置離線狀態（離線時保留最後的狀態）"
+                }
+            },
+            "device": {
+                "title": "裝置篩選",
+                "description": "篩選方式為 Exclude 時，裝置清單中勾選的裝置不會加入；篩選方式為 Include 時，只加入裝置清單中勾選的裝置。",
+                "data": {
+                    "filter_method": "篩選方式",
+                    "target_devices": "裝置清單"
+                }
+            },
+            "entity_device_selector": {
+                "title": "選擇裝置",
+                "description": "請選擇要操作的裝置",
+                "data": {
+                    "target_device": "目標裝置"
+                }
+            },
+            "entity_filter": {
+                "title": "實體篩選",
+                "description": "篩選方式為 Exclude 時，實體清單中勾選的實體不會加入；篩選方式為 Include 時，只加入實體清單中勾選的實體。",
+                "data": {
+                    "device_id": "目標裝置（請勿修改）",
+                    "filter_method": "篩選方式",
+                    "target_entities": "實體清單"
+                }
+            }
+        }
+    },
+    "services": {
+        "send_raw_command": {
+            "name": "傳送原始指令",
+            "description": "使用海爾裝置 ID 傳送屬性，內容原樣送出、不進行驗證。",
+            "fields": {
+                "device_id": {
+                    "name": "海爾裝置 ID"
+                },
+                "attrs": {
+                    "name": "屬性"
+                }
+            }
+        }
+    }
+}
