@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 import math
 import struct
 from typing import Any
@@ -48,6 +49,8 @@ class LocalDeviceCodec(ABC):
 
     __slots__ = ()
     name: str = ""
+    # True for codecs whose writes are packed as a read-modify-write group frame.
+    group_write: bool = False
 
     @abstractmethod
     def matches(
@@ -66,6 +69,21 @@ class LocalDeviceCodec(ABC):
     @abstractmethod
     def encode_command(self, attr_name: str, value: Any) -> bytes | None:
         """Encode one cloud attribute write into an EPP frame, or ``None`` for cloud fallback."""
+
+    def encode_group_command(
+        self, attributes: Mapping[str, Any], status_data: bytes | None
+    ) -> bytes | None:
+        """Encode a batch of writes from a live EPP status frame, or ``None`` to fall back."""
+        return None
+
+    def group_write_matches(
+        self,
+        attributes: Mapping[str, Any],
+        expected_frame: bytes,
+        status_data: bytes | None,
+    ) -> bool:
+        """Return whether a fresh status read reflects the sent group command."""
+        return True
 
 
 class Lhpa200LocalCodec(LocalDeviceCodec):
@@ -176,8 +194,291 @@ class Lhpa200LocalCodec(LocalDeviceCodec):
         return None
 
 
+class Compact12AcLocalCodec(LocalDeviceCodec):
+    """Compact-12 AC codec validated on KFR-35G/XAB13TU1 (117-byte report).
+
+    The compact-12 layout is a 12-word (24-byte) big-endian status report identified
+    by uPlusId/wifi_type ``00000000000000008080000000041410``.  Status display is
+    read-only decoded from ``6D01``; writes are a read-modify-write ``4D5F`` group
+    frame seeded from the live status data supplied by the session.
+    """
+
+    __slots__ = ()
+    name = "compact12_ac"
+    group_write = True
+    _PRODUCT_NAMES = frozenset({"kfr-35g/xab13tu1 室内机总成"})
+    _PRODUCT_CODES = frozenset({"aaabv5007"})
+    _WIFI_TYPES = frozenset({"00000000000000008080000000041410"})
+    _GROUP_CMD = b"\x4d\x5f"
+    _STATUS_CMDS = (EPP_RPT_STATUS, b"\x6d\x5f")
+    _MODE = {0: "0", 1: "1", 2: "4", 3: "6", 4: "2"}  # auto/cool/heat/fan_only/dry
+    _FAN = {0: "1", 1: "2", 2: "3", 3: "5"}  # high/medium/low/auto
+    _GROUP_WRITE_KEYS = frozenset(
+        {
+            "onOffStatus",
+            "operationMode",
+            "windSpeed",
+            "windDirectionVertical",
+            "windDirectionHorizontal",
+            "targetTemperature",
+            "humanSensingStatus",
+        }
+    )
+
+    def matches(
+        self,
+        product_name: str | None,
+        product_code: str | None = None,
+        device_type: str | None = None,
+        wifi_type: str | None = None,
+    ) -> bool:
+        if product_name and product_name.strip().lower() in self._PRODUCT_NAMES:
+            return True
+        if product_code and product_code.strip().lower() in self._PRODUCT_CODES:
+            return True
+        if wifi_type and wifi_type.strip().lower() in self._WIFI_TYPES:
+            return True
+        return False
+
+    @staticmethod
+    def _bool_str(flag: bool) -> str:
+        return "true" if flag else "false"
+
+    def decode_epp(self, frame_type: int, cmd: bytes, data: bytes) -> dict[str, Any] | None:
+        if frame_type == EPP_FRAME_TYPE_REFUSED or cmd == EPP_RPT_ALARM:
+            return None
+        if cmd not in self._STATUS_CMDS or len(data) != 24:
+            return None
+
+        words = [int.from_bytes(data[i : i + 2], "big") for i in range(0, 24, 2)]
+        # Keep the 1-based compact-12 word numbering intact: words 2-5 (outdoor
+        # temperature/air-quality raw, input power raw, PM raw, and reserved)
+        # are not exposed as cloud attributes, so mark them with a leading "_".
+        (
+            w1,
+            _w2,
+            _w3,
+            _w4,
+            _w5,
+            w6,
+            w7,
+            w8,
+            w9,
+            w10,
+            w11,
+            w12,
+        ) = words
+
+        indoor = w1
+        target = w12 + 16
+        if not (0 <= indoor <= 60 and 16 <= target <= 30):
+            return None
+
+        out: dict[str, Any] = {
+            "onOffStatus": self._bool_str(bool(w9 & 0x0001)),
+            "targetTemperature": str(target),
+            "indoorTemperature": str(indoor),
+            "windDirectionVertical": "8" if (w8 & 0x0001) else "0",
+            "windDirectionHorizontal": "7" if (w8 & 0x0002) else "0",
+            "electricHeatingStatus": self._bool_str(bool(w9 & 0x0002)),
+            "selfCleaningStatus": self._bool_str(bool(w9 & 0x0004)),
+            "healthMode": self._bool_str(bool(w9 & 0x0008)),
+            # Pending positive-state validation on KFR-35G/XAB13TU1 (public compact-12 map).
+            "humidificationStatus": self._bool_str(bool(w9 & 0x0040)),
+            "energySavingStatus": self._bool_str(bool(w9 & 0x0400)),
+            "tempUnit": "2" if (w9 & 0x0800) else "1",
+            "humanSensingStatus": "3" if (w9 & 0x1000) else "0",
+            "cloudControlStatus": self._bool_str(bool(w9 & 0x2000)),
+            "sleepCurveStatus": self._bool_str(bool(w9 & 0x4000)),
+            "lockStatus": self._bool_str(bool(w9 & 0x8000)),
+            "freshAirStatus": self._bool_str(bool(w10 & 0x0001)),
+            "rapidMode": self._bool_str(bool(w10 & 0x0002)),
+            "muteStatus": self._bool_str(bool(w10 & 0x0004)),
+            "healthyWindUpStatus": self._bool_str(bool(w10 & 0x0008)),
+            "healthyWindDownUpStatus": self._bool_str(bool(w10 & 0x0010)),
+            # Observed on KFR-35G/XAB13TU1: bit5 is a screen-off flag (inverse of
+            # cloud screenDisplayStatus); kept explicit until more models confirm it.
+            "screenDisplayStatus": self._bool_str(not bool(w10 & 0x0020)),
+        }
+        mode = self._MODE.get(w6)
+        if mode is not None:
+            out["operationMode"] = mode
+        fan = self._FAN.get(w7)
+        if fan is not None:
+            out["windSpeed"] = fan
+        target_humidity = (w11 >> 8) & 0xFF
+        if 0 <= target_humidity <= 100:
+            out["targetHumidity"] = str(target_humidity)
+        return out
+
+    def decode_status(self, blob: bytes) -> dict[str, Any] | None:
+        parts = epp_frame_parts(blob)
+        if parts is None:
+            return None
+        return self.decode_epp(*parts)
+
+    def encode_command(self, attr_name: str, value: Any) -> bytes | None:
+        # Single-attribute calls have no live status baseline; use encode_group_command().
+        return None
+
+    @staticmethod
+    def _set_word_field(
+        words: bytearray, word_number: int, bit: int, length: int, value: int
+    ) -> None:
+        offset = (word_number - 1) * 2
+        if offset + 1 >= len(words):
+            raise HaierLocalProtocolError(
+                f"word {word_number} outside compact-12 12-word array"
+            )
+        word = (words[offset] << 8) | words[offset + 1]
+        mask = ((1 << length) - 1) << bit
+        word = (word & ~mask) | ((value << bit) & mask)
+        words[offset] = (word >> 8) & 0xFF
+        words[offset + 1] = word & 0xFF
+
+    @staticmethod
+    def _enum_text(value: Any, attr_name: str) -> str:
+        if isinstance(value, bool):
+            raise HaierLocalProtocolError(
+                f"invalid {attr_name} value: {value!r}"
+            )
+        if isinstance(value, float):
+            if not math.isfinite(value) or not value.is_integer():
+                raise HaierLocalProtocolError(
+                    f"invalid {attr_name} value: {value!r}"
+                )
+            return str(int(value))
+        text = str(value).strip()
+        if not text:
+            raise HaierLocalProtocolError(f"invalid {attr_name} value: {value!r}")
+        return text
+
+    def encode_group_command(
+        self, attributes: Mapping[str, Any], status_data: bytes | None
+    ) -> bytes | None:
+        if not isinstance(attributes, Mapping) or not attributes:
+            return None
+        if status_data is None or len(status_data) != 24:
+            return None
+        if self.decode_epp(0x06, EPP_RPT_STATUS, bytes(status_data)) is None:
+            return None
+
+        words = bytearray(status_data)
+        for attr_name, value in attributes.items():
+            if attr_name not in self._GROUP_WRITE_KEYS:
+                return None
+
+            if attr_name == "onOffStatus":
+                raw = 1 if _parse_bool(value) else 0
+                self._set_word_field(words, 9, 0, 1, raw)
+            elif attr_name == "operationMode":
+                mode_map = {v: k for k, v in self._MODE.items()}
+                code = mode_map.get(self._enum_text(value, attr_name))
+                if code is None:
+                    raise HaierLocalProtocolError(
+                        f"unsupported operationMode value: {value!r}"
+                    )
+                self._set_word_field(words, 6, 0, 16, code)
+            elif attr_name == "windSpeed":
+                fan_map = {v: k for k, v in self._FAN.items()}
+                code = fan_map.get(self._enum_text(value, attr_name))
+                if code is None:
+                    raise HaierLocalProtocolError(
+                        f"unsupported windSpeed value: {value!r}"
+                    )
+                self._set_word_field(words, 7, 0, 16, code)
+            elif attr_name == "windDirectionVertical":
+                if isinstance(value, bool):
+                    raw = 1 if value else 0
+                else:
+                    text = self._enum_text(value, attr_name)
+                    if text == "0":
+                        raw = 0
+                    elif text == "8":
+                        raw = 1
+                    else:
+                        raise HaierLocalProtocolError(
+                            f"unsupported windDirectionVertical value: {value!r}"
+                        )
+                self._set_word_field(words, 8, 0, 1, raw)
+            elif attr_name == "windDirectionHorizontal":
+                if isinstance(value, bool):
+                    raw = 1 if value else 0
+                else:
+                    text = self._enum_text(value, attr_name)
+                    if text == "0":
+                        raw = 0
+                    elif text == "7":
+                        raw = 1
+                    else:
+                        raise HaierLocalProtocolError(
+                            f"unsupported windDirectionHorizontal value: {value!r}"
+                        )
+                self._set_word_field(words, 8, 1, 1, raw)
+            elif attr_name == "targetTemperature":
+                if isinstance(value, bool):
+                    raise HaierLocalProtocolError(
+                        f"invalid targetTemperature value: {value!r}"
+                    )
+                try:
+                    temp_f = float(value)
+                except (TypeError, ValueError) as err:
+                    raise HaierLocalProtocolError(
+                        f"invalid targetTemperature value: {value!r}"
+                    ) from err
+                if not math.isfinite(temp_f):
+                    raise HaierLocalProtocolError(
+                        f"invalid targetTemperature value: {value!r}"
+                    )
+                temp_i = int(round(temp_f))
+                if abs(temp_f - temp_i) > 1e-6 or not (16 <= temp_i <= 30):
+                    raise HaierLocalProtocolError(
+                        f"unsupported targetTemperature value: {value!r}"
+                    )
+                self._set_word_field(words, 12, 0, 16, temp_i - 16)
+            elif attr_name == "humanSensingStatus":
+                if isinstance(value, bool):
+                    raw = 1 if value else 0
+                else:
+                    text = self._enum_text(value, attr_name)
+                    if text == "0":
+                        raw = 0
+                    elif text == "3":
+                        raw = 1
+                    else:
+                        raise HaierLocalProtocolError(
+                            f"unsupported humanSensingStatus value: {value!r}"
+                        )
+                self._set_word_field(words, 9, 12, 1, raw)
+
+        return build_epp_frame(EPP_FRAME_TYPE_CTRL, self._GROUP_CMD, bytes(words))
+
+    def group_write_matches(
+        self,
+        attributes: Mapping[str, Any],
+        expected_frame: bytes,
+        status_data: bytes | None,
+    ) -> bool:
+        if not isinstance(attributes, Mapping) or not attributes:
+            return False
+        if status_data is None or len(status_data) != 24:
+            return False
+        parts = epp_frame_parts(expected_frame)
+        if parts is None or parts[1] != self._GROUP_CMD or len(parts[2]) != 24:
+            return False
+        actual = self.decode_epp(0x06, EPP_RPT_STATUS, status_data)
+        expected = self.decode_epp(0x06, EPP_RPT_STATUS, parts[2])
+        if actual is None or expected is None:
+            return False
+        return all(
+            key in expected and actual.get(key) == expected.get(key)
+            for key in attributes
+        )
+
+
 LOCAL_CODECS: list[LocalDeviceCodec] = [
     Lhpa200LocalCodec(),
+    Compact12AcLocalCodec(),
 ]
 
 

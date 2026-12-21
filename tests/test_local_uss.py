@@ -972,6 +972,37 @@ async def test_persistent_session_partial_reads_passive_ack_and_refusal() -> Non
 
 
 @pytest.mark.asyncio
+async def test_session_last_status_data_and_fresh_read_baseline() -> None:
+    codec = codec_mod.Lhpa200LocalCodec()
+    server, port, state, _words = await _start_mock_uss_server(auto_push=False)
+    sess = session_mod.HaierUssSession(
+        "127.0.0.1",
+        "AABBCCDDEEFF",
+        _TEST_KEY,
+        decode_status=codec.decode_status,
+        decode_epp=codec.decode_epp,
+        port=port,
+        timeout=2.0,
+        keepalive_s=5.0,
+        passive_wait_s=0.05,
+        expected_version=5132,
+    )
+    try:
+        sess.start()
+        await sess.wait_ready(timeout=2.0)
+        assert sess.last_status_data == _SAMPLE_WORDS
+        before = state["queries_4d01"]
+        fresh = await sess.async_read_status_data(timeout=1.5)
+        assert fresh == _SAMPLE_WORDS
+        assert sess.last_status_data == _SAMPLE_WORDS
+        assert state["queries_4d01"] == before + 1
+    finally:
+        await sess.stop()
+        await _close_server(server, state)
+    assert sess.last_status_data is None
+
+
+@pytest.mark.asyncio
 async def test_persistent_session_active_4d01_and_keepalive_reconnect() -> None:
     codec = codec_mod.Lhpa200LocalCodec()
     server, port, state, _words = await _start_mock_uss_server(auto_push=False)

@@ -55,6 +55,7 @@ class _LocalSessionEntry:
     session: HaierUssSession
     local_marked_offline: bool = False
     last_published_attrs: dict[str, Any] = field(default_factory=dict)
+    command_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class HaierLocalGateway:
@@ -483,6 +484,29 @@ class HaierLocalGateway:
             return _EMPTY_ATTR_KEYS
         return entry.session.live_attribute_keys
 
+    async def _confirm_group_write(
+        self,
+        entry: _LocalSessionEntry,
+        attributes: dict[str, Any],
+        frame: bytes,
+    ) -> bool:
+        """Read fresh status after a group write and confirm requested fields landed."""
+        for attempt in range(3):
+            fresh = await entry.session.async_read_status_data()
+            if fresh is not None:
+                try:
+                    if entry.codec.group_write_matches(attributes, frame, fresh):
+                        return True
+                except Exception as err:  # pragma: no cover - defensive logging
+                    _LOGGER.debug(
+                        "Local codec %s group confirmation failed: %s",
+                        entry.codec.name,
+                        err,
+                    )
+            if attempt < 2:
+                await asyncio.sleep(0.05)
+        return False
+
     async def async_send_command_partial(
         self, device_id: str, attributes: dict[str, Any]
     ) -> dict[str, Any]:
@@ -493,36 +517,76 @@ class HaierLocalGateway:
         if entry is None or not entry.session.connected:
             return dict(attributes)
 
-        encoded: list[tuple[str, Any, bytes]] = []
-        for attr_name, value in attributes.items():
-            try:
-                frame = entry.codec.encode_command(attr_name, value)
-            except (ValueError, TypeError, OverflowError, HaierLocalProtocolError) as err:
-                _LOGGER.debug(
-                    "Local codec %s rejected %s=%r for %s (%s); falling back to cloud",
-                    entry.codec.name,
-                    attr_name,
-                    value,
-                    device_id,
-                    err,
-                )
-                return dict(attributes)
-            if frame is None:
-                return dict(attributes)
-            encoded.append((attr_name, value, frame))
+        # Serialize the whole per-device transaction.  A compact-12 group write is a
+        # full-state read-modify-write; interleaving two logical commands from HA
+        # (for example climate onOff + operationMode) would let a stale baseline
+        # overwrite the previous command (e.g. open then immediately close).
+        async with entry.command_lock:
+            if getattr(entry.codec, "group_write", False):
+                fresh_status = await entry.session.async_read_status_data()
+                if fresh_status is None:
+                    return dict(attributes)
+                try:
+                    frame = entry.codec.encode_group_command(attributes, fresh_status)
+                except (ValueError, TypeError, OverflowError, HaierLocalProtocolError) as err:
+                    _LOGGER.debug(
+                        "Local codec %s rejected group control %r for %s (%s); falling back to cloud",
+                        entry.codec.name,
+                        attributes,
+                        device_id,
+                        err,
+                    )
+                    return dict(attributes)
+                if frame is None:
+                    return dict(attributes)
+                try:
+                    await entry.session.send_epp(frame)
+                except (TimeoutError, HaierLocalProtocolError, OSError) as err:
+                    _LOGGER.warning(
+                        "Local uSS group command failed for %s (%s); falling back to cloud",
+                        device_id,
+                        err,
+                    )
+                    return dict(attributes)
+                # Keep the lock until a fresh 4D01 read shows the command landed,
+                # so the next queued command reads the updated baseline.
+                if not await self._confirm_group_write(entry, attributes, frame):
+                    _LOGGER.warning(
+                        "Local uSS group command for %s sent but fresh status did not confirm it",
+                        device_id,
+                    )
+                return {}
 
-        for idx, (_attr_name, _value, frame) in enumerate(encoded):
-            try:
-                await entry.session.send_epp(frame)
-            except (TimeoutError, HaierLocalProtocolError, OSError) as err:
-                _LOGGER.warning(
-                    "Local uSS command failed for %s (%s); falling back to cloud",
-                    device_id,
-                    err,
-                )
-                return {k: v for k, v, _ in encoded[idx:]}
+            encoded: list[tuple[str, Any, bytes]] = []
+            for attr_name, value in attributes.items():
+                try:
+                    frame = entry.codec.encode_command(attr_name, value)
+                except (ValueError, TypeError, OverflowError, HaierLocalProtocolError) as err:
+                    _LOGGER.debug(
+                        "Local codec %s rejected %s=%r for %s (%s); falling back to cloud",
+                        entry.codec.name,
+                        attr_name,
+                        value,
+                        device_id,
+                        err,
+                    )
+                    return dict(attributes)
+                if frame is None:
+                    return dict(attributes)
+                encoded.append((attr_name, value, frame))
 
-        return {}
+            for idx, (_attr_name, _value, frame) in enumerate(encoded):
+                try:
+                    await entry.session.send_epp(frame)
+                except (TimeoutError, HaierLocalProtocolError, OSError) as err:
+                    _LOGGER.warning(
+                        "Local uSS command failed for %s (%s); falling back to cloud",
+                        device_id,
+                        err,
+                    )
+                    return {k: v for k, v, _ in encoded[idx:]}
+
+            return {}
 
     async def async_try_send_command(self, device_id: str, attributes: dict[str, Any]) -> bool:
         """Attempt to send *attributes* over LAN uSS v2; return ``False`` to fall back to cloud."""
