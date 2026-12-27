@@ -10,7 +10,7 @@ from . import async_register_entity
 from .core.attribute import HaierAttribute
 from .core.device import HaierDevice
 from .entity import HaierAbstractEntity
-from .helpers import try_read_as_bool
+from .helpers import try_read_as_bool, encode_command_value
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -39,11 +39,13 @@ class HaierSwitch(HaierAbstractEntity, SwitchEntity):
 
     def turn_on(self, **kwargs: Any) -> None:
         self._send_command({
-            self._attribute.key: True
+            self._attribute.key: encode_command_value(
+                self._attribute.ext.get('command_value_type'), True)
         })
 
     def turn_off(self, **kwargs: Any) -> None:
         self._send_command({
-            self._attribute.key: False
+            self._attribute.key: encode_command_value(
+                self._attribute.ext.get('command_value_type'), False)
         })
 
