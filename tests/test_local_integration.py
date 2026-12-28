@@ -859,7 +859,8 @@ async def test_casarte_645_local_levels_and_write_fallback(tmp_path: Path, monke
         await hass.async_block_till_done()
         assert sensor.available and sensor.native_value == "6"
         assert len(gw.get_live_attributes(device.id)) == 18
-        writes = {"quickFreezingMode": "true"}
+        # Even fields shared with group-write codecs must stay on the cloud path.
+        writes = {"quickFreezingMode": "true", "humanSensingStatus": "false"}
         assert await gw.async_send_command_partial(device.id, writes) == writes
         assert state["commands"] == []
     finally:

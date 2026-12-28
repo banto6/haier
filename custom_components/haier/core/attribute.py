@@ -6,7 +6,7 @@ from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
 from homeassistant.components.switch import SwitchDeviceClass
 from homeassistant.const import Platform, UnitOfTemperature, PERCENTAGE, UnitOfVolume, UnitOfEnergy, UnitOfTime
 
-from custom_components.haier.helpers import equals_ignore_case, contains_any_ignore_case
+from custom_components.haier.helpers import equals_ignore_case, contains_any_ignore_case, infer_command_value_type
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -189,7 +189,9 @@ class V1SpecAttributeParser(HaierAttributeParser, ABC):
             'device_class': SwitchDeviceClass.SWITCH
         }
 
-        return HaierAttribute(attribute['name'], attribute['desc'], Platform.SWITCH, options)
+        # 记录物模型值类型，下发时按类型编码（字符串"true"机型发布尔报 S00004）
+        ext = {'command_value_type': infer_command_value_type(attribute)}
+        return HaierAttribute(attribute['name'], attribute['desc'], Platform.SWITCH, options, ext)
 
     @staticmethod
     def _parse_as_button(attribute):
@@ -226,10 +228,21 @@ class V1SpecAttributeParser(HaierAttributeParser, ABC):
             'target_temperature_step': float(target_temperature_attr['valueRange']['dataStep']['step'])
         }
 
+        # 记录各可写属性在物模型中的值类型，下发指令时按类型编码。
+        # 同一属性在不同机型上可能是布尔/字符串"true"/整数/字符串数字，
+        # 发错类型设备报 S00004（如 KFR-35G 的 onOffStatus 为字符串）。
+        command_value_types = {}
+        for attr in attributes:
+            if attr.get('writable'):
+                value_type = infer_command_value_type(attr)
+                if value_type is not None:
+                    command_value_types[attr['name']] = value_type
+
         ext = {
             'customize': True,
             # 是否存在多个风口
-            'exist_multiple_vents': 'windSpeedL' in feature_fields
+            'exist_multiple_vents': 'windSpeedL' in feature_fields,
+            'command_value_types': command_value_types
         }
 
         return HaierAttribute('climate', 'Climate', Platform.CLIMATE, options, ext)
