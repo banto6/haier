@@ -476,9 +476,247 @@ class Compact12AcLocalCodec(LocalDeviceCodec):
         )
 
 
+class _AcFieldSpec:
+    """Bitfield descriptor for Haier AC 6D01 status / 6001 grSetDAC frames."""
+
+    __slots__ = (
+        "name",
+        "word_1b",
+        "start_bit",
+        "length",
+        "kind",
+        "scale",
+        "offset",
+        "epp_to_std",
+        "std_to_epp",
+        "dac_word_1b",
+    )
+
+    def __init__(
+        self,
+        name: str,
+        word_1b: int,
+        start_bit: int,
+        length: int,
+        kind: str,
+        scale: float = 1.0,
+        offset: float = 0.0,
+        epp_to_std: dict[int, int] | None = None,
+        dac_word_1b: int | None = None,
+    ) -> None:
+        self.name = name
+        self.word_1b = word_1b
+        self.start_bit = start_bit
+        self.length = length
+        self.kind = kind
+        self.scale = scale
+        self.offset = offset
+        self.epp_to_std = epp_to_std
+        self.std_to_epp = {v: k for k, v in epp_to_std.items()} if epp_to_std else None
+        self.dac_word_1b = dac_word_1b
+
+
+_AC_WIND_SPEED_MAP: dict[int, int] = {
+    2: 1,  # HIGH
+    4: 2,  # MEDIUM
+    6: 3,  # LOW
+    7: 4,
+    0: 5,  # AUTO
+    1: 6,
+    3: 7,
+    5: 8,
+}
+
+_AC_V_SWING_MAP: dict[int, int] = {
+    0: 0,
+    1: 1,
+    2: 2,
+    3: 3,
+    4: 4,
+    6: 5,
+    8: 6,
+    10: 7,
+    12: 8,
+    14: 9,
+    13: 10,
+}
+
+_AC_TEMP_UNIT_MAP: dict[int, int] = {0: 1, 1: 2}
+_AC_SEASON_MAP: dict[int, int] = {0: 1, 1: 2}
+
+# Derived from device EPP profile 挂机通用_V2D18S_0D13 (typeId 20086108008203240212001180083252...40).
+_KFR35G_FIELDS: tuple[_AcFieldSpec, ...] = (
+    _AcFieldSpec("targetTemperature", 20, 8, 8, "linear", 0.5, 0.0, dac_word_1b=1),
+    _AcFieldSpec("windDirectionVerticalR", 20, 4, 4, "enum", epp_to_std=_AC_V_SWING_MAP, dac_word_1b=1),
+    _AcFieldSpec("windDirectionVerticalL", 20, 0, 4, "enum", epp_to_std=_AC_V_SWING_MAP, dac_word_1b=1),
+    _AcFieldSpec("operationMode", 21, 13, 3, "enum", dac_word_1b=2),
+    _AcFieldSpec("specialMode", 21, 11, 2, "enum", dac_word_1b=2),
+    _AcFieldSpec("windSpeedL", 21, 8, 3, "enum", epp_to_std=_AC_WIND_SPEED_MAP, dac_word_1b=2),
+    _AcFieldSpec("energySavePeriod", 21, 0, 8, "linear", 1.0, 15.0, dac_word_1b=2),
+    _AcFieldSpec("selfCleaning56Status", 22, 15, 1, "bool", dac_word_1b=3),
+    _AcFieldSpec("heatAccumulationStatus", 22, 14, 1, "bool", dac_word_1b=3),
+    _AcFieldSpec("tempUnit", 22, 13, 1, "enum", epp_to_std=_AC_TEMP_UNIT_MAP, dac_word_1b=3),
+    _AcFieldSpec("pmvStatus", 22, 12, 1, "bool", dac_word_1b=3),
+    _AcFieldSpec("intelligenceStatus", 22, 11, 1, "bool", dac_word_1b=3),
+    _AcFieldSpec("screenDisplayStatus", 22, 9, 1, "bool", dac_word_1b=3),
+    _AcFieldSpec("10degreeHeatingStatus", 22, 8, 1, "bool", dac_word_1b=3),
+    _AcFieldSpec("echoStatus", 22, 7, 1, "bool", dac_word_1b=3),
+    _AcFieldSpec("lockStatus", 22, 6, 1, "bool", dac_word_1b=3),
+    _AcFieldSpec("silentSleepStatus", 22, 5, 1, "bool", dac_word_1b=3),
+    _AcFieldSpec("muteStatus", 22, 4, 1, "bool", dac_word_1b=3),
+    _AcFieldSpec("rapidMode", 22, 3, 1, "bool", dac_word_1b=3),
+    _AcFieldSpec("electricHeatingStatus", 22, 2, 1, "bool", dac_word_1b=3),
+    _AcFieldSpec("healthMode", 22, 1, 1, "bool", dac_word_1b=3),
+    _AcFieldSpec("onOffStatus", 22, 0, 1, "bool", dac_word_1b=3),
+    _AcFieldSpec("targetHumidity", 23, 8, 8, "linear", 1.0, 30.0, dac_word_1b=4),
+    _AcFieldSpec("windDirectionHorizontalL", 23, 0, 3, "enum", dac_word_1b=4),
+    _AcFieldSpec("energySavingStatus", 24, 6, 1, "bool", dac_word_1b=5),
+    _AcFieldSpec("lightStatus", 24, 5, 1, "bool", dac_word_1b=5),
+    _AcFieldSpec("freshAirStatus", 24, 0, 1, "bool", dac_word_1b=5),
+    _AcFieldSpec("windSpeedR", 25, 11, 3, "enum", epp_to_std=_AC_WIND_SPEED_MAP, dac_word_1b=6),
+    _AcFieldSpec("windDirectionHorizontalR", 25, 8, 3, "enum", dac_word_1b=6),
+    _AcFieldSpec("windDirectionVertical", 25, 0, 4, "enum", epp_to_std=_AC_V_SWING_MAP, dac_word_1b=6),
+    _AcFieldSpec("windDirectionHorizontal", 26, 13, 3, "enum", dac_word_1b=7),
+    _AcFieldSpec("windSpeed", 26, 8, 3, "enum", epp_to_std=_AC_WIND_SPEED_MAP, dac_word_1b=7),
+    _AcFieldSpec("timingPowerOn", 28, 0, 16, "linear", 1.0, 0.0, dac_word_1b=9),
+    _AcFieldSpec("timingPowerOff", 29, 0, 16, "linear", 1.0, 0.0, dac_word_1b=10),
+    _AcFieldSpec("cleanningMode", 30, 0, 3, "enum", dac_word_1b=11),
+    _AcFieldSpec("setFanSpeed", 31, 8, 8, "linear", 10.0, 300.0, dac_word_1b=12),
+    _AcFieldSpec("setPressFrequency", 31, 0, 8, "linear", 1.0, 0.0, dac_word_1b=12),
+    _AcFieldSpec("indoorTemperature", 33, 8, 8, "linear", 0.5, 0.0),
+    _AcFieldSpec("indoorHumidity", 33, 0, 8, "linear", 1.0, 0.0),
+    _AcFieldSpec("outdoorTemperature", 34, 8, 8, "linear", 1.0, -64.0),
+    _AcFieldSpec("season", 34, 6, 1, "enum", epp_to_std=_AC_SEASON_MAP),
+    _AcFieldSpec("errCode", 35, 8, 8, "enum"),
+)
+
+_KFR35G_WRITABLE_FIELDS: dict[str, _AcFieldSpec] = {
+    f.name: f for f in _KFR35G_FIELDS if f.dac_word_1b is not None
+}
+
+_KFR35G_WIFI_TYPE = "2008610800820324021200118008325200000000000000000000000000000040"
+
+
+class Kfr35gLaa81u1LocalCodec(LocalDeviceCodec):
+    """Local EPP codec for Haier KFR-35G/LAA81U1 (AAC7C1000) split AC."""
+
+    name = "haier_kfr35g_laa81u1"
+
+    def __init__(self) -> None:
+        self._last_dac_words: bytearray | None = None
+
+    def matches(
+        self,
+        product_name: str | None,
+        product_code: str | None = None,
+        device_type: str | None = None,
+        wifi_type: str | None = None,
+    ) -> bool:
+        if wifi_type and wifi_type.strip().lower() == _KFR35G_WIFI_TYPE:
+            return True
+        if product_code and product_code.strip().upper() == "AAC7C1000":
+            return True
+        if product_name and "KFR-35G/LAA81U1" in product_name.upper():
+            return True
+        return False
+
+    def decode_epp(self, frame_type: int, cmd: bytes, data: bytes) -> dict[str, Any] | None:
+        if frame_type in (0x02, 0x06) and cmd == b"\x6d\x01":
+            return self.decode_status(data)
+        return None
+
+    def decode_status(self, blob: bytes) -> dict[str, Any] | None:
+        word_count = len(blob) // 2
+        if word_count < 34:
+            return None
+
+        if word_count >= 32:
+            # Words 20..32 (1-based) form the 26-byte grSetDAC (6001) payload.
+            self._last_dac_words = bytearray(blob[38:64])
+
+        result: dict[str, Any] = {}
+        for spec in _KFR35G_FIELDS:
+            if spec.word_1b > word_count:
+                continue
+            offset = (spec.word_1b - 1) * 2
+            word_val = _U16_STRUCT.unpack_from(blob, offset)[0]
+            raw = (word_val >> spec.start_bit) & ((1 << spec.length) - 1)
+
+            if spec.kind == "bool":
+                result[spec.name] = bool(raw)
+            elif spec.kind == "enum":
+                if spec.epp_to_std is not None:
+                    if raw not in spec.epp_to_std:
+                        continue
+                    result[spec.name] = spec.epp_to_std[raw]
+                else:
+                    result[spec.name] = raw
+            elif spec.kind == "linear":
+                val = raw * spec.scale + spec.offset
+                if spec.scale == 1.0 and spec.offset.is_integer():
+                    result[spec.name] = int(val)
+                else:
+                    result[spec.name] = round(val, 2)
+        return result
+
+    def encode_command(self, attr_name: str, value: Any) -> bytes | None:
+        if attr_name == "getAllProperty":
+            return build_epp_frame(EPP_FRAME_TYPE_CTRL, EPP_CMD_GET_ALL)
+
+        if attr_name == "onOffStatus":
+            flag = _parse_bool(value)
+            if self._last_dac_words is not None:
+                self._patch_dac_word(3, 0, 1, 1 if flag else 0)
+            return build_epp_frame(
+                EPP_FRAME_TYPE_CTRL, b"\x5d\x01", _U16_STRUCT.pack(1 if flag else 0)
+            )
+
+        spec = _KFR35G_WRITABLE_FIELDS.get(attr_name)
+        if spec is None or spec.dac_word_1b is None or self._last_dac_words is None:
+            return None
+
+        if spec.kind == "bool":
+            epp_val = 1 if _parse_bool(value) else 0
+        elif spec.kind == "enum":
+            num_f = float(value)
+            if not math.isfinite(num_f) or not num_f.is_integer():
+                raise HaierLocalProtocolError(f"unsupported {attr_name}: {value!r}")
+            std_val = int(num_f)
+            if spec.std_to_epp is not None:
+                if std_val not in spec.std_to_epp:
+                    raise HaierLocalProtocolError(f"unsupported {attr_name}: {value!r}")
+                epp_val = spec.std_to_epp[std_val]
+            else:
+                epp_val = std_val
+        elif spec.kind == "linear":
+            num_f = float(value)
+            if not math.isfinite(num_f):
+                raise HaierLocalProtocolError(f"unsupported {attr_name}: {value!r}")
+            epp_val = int(round((num_f - spec.offset) / spec.scale))
+        else:
+            return None
+
+        max_val = (1 << spec.length) - 1
+        if not (0 <= epp_val <= max_val):
+            raise HaierLocalProtocolError(f"{attr_name} out of range: {value!r}")
+
+        self._patch_dac_word(spec.dac_word_1b, spec.start_bit, spec.length, epp_val)
+        return build_epp_frame(EPP_FRAME_TYPE_CTRL, b"\x60\x01", bytes(self._last_dac_words))
+
+    def _patch_dac_word(self, dac_word_1b: int, start_bit: int, length: int, epp_val: int) -> None:
+        assert self._last_dac_words is not None
+        offset = (dac_word_1b - 1) * 2
+        word_val = _U16_STRUCT.unpack_from(self._last_dac_words, offset)[0]
+        mask = ((1 << length) - 1) << start_bit
+        new_word = (word_val & ~mask) | ((epp_val << start_bit) & mask)
+        _U16_STRUCT.pack_into(self._last_dac_words, offset, new_word)
+
+
+
 LOCAL_CODECS: list[LocalDeviceCodec] = [
     Lhpa200LocalCodec(),
     Compact12AcLocalCodec(),
+    Kfr35gLaa81u1LocalCodec(),
 ]
 
 
