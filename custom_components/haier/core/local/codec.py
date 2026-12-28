@@ -12,6 +12,8 @@ from .protocol import (
     EPP_CMD_GET_ALL,
     EPP_FRAME_TYPE_CTRL,
     EPP_FRAME_TYPE_REFUSED,
+    EPP_FRAME_TYPE_REPORT,
+    EPP_FRAME_TYPE_RESP,
     EPP_RPT_ALARM,
     EPP_RPT_STATUS,
     HaierLocalProtocolError,
@@ -600,10 +602,12 @@ _KFR35G_WIFI_TYPE = "20086108008203240212001180083252000000000000000000000000000
 class Kfr35gLaa81u1LocalCodec(LocalDeviceCodec):
     """Local EPP codec for Haier KFR-35G/LAA81U1 (AAC7C1000) split AC."""
 
+    __slots__ = ()
     name = "haier_kfr35g_laa81u1"
-
-    def __init__(self) -> None:
-        self._last_dac_words: bytearray | None = None
+    group_write = True
+    _GROUP_CMD = b"\x60\x01"
+    _DAC_SLICE_OFFSET = 38
+    _DAC_SLICE_LEN = 26
 
     def matches(
         self,
@@ -621,7 +625,7 @@ class Kfr35gLaa81u1LocalCodec(LocalDeviceCodec):
         return False
 
     def decode_epp(self, frame_type: int, cmd: bytes, data: bytes) -> dict[str, Any] | None:
-        if frame_type in (0x02, 0x06) and cmd == b"\x6d\x01":
+        if frame_type in (EPP_FRAME_TYPE_RESP, EPP_FRAME_TYPE_REPORT) and cmd == EPP_RPT_STATUS:
             return self.decode_status(data)
         return None
 
@@ -629,10 +633,6 @@ class Kfr35gLaa81u1LocalCodec(LocalDeviceCodec):
         word_count = len(blob) // 2
         if word_count < 34:
             return None
-
-        if word_count >= 32:
-            # Words 20..32 (1-based) form the 26-byte grSetDAC (6001) payload.
-            self._last_dac_words = bytearray(blob[38:64])
 
         result: dict[str, Any] = {}
         for spec in _KFR35G_FIELDS:
@@ -662,55 +662,91 @@ class Kfr35gLaa81u1LocalCodec(LocalDeviceCodec):
     def encode_command(self, attr_name: str, value: Any) -> bytes | None:
         if attr_name == "getAllProperty":
             return build_epp_frame(EPP_FRAME_TYPE_CTRL, EPP_CMD_GET_ALL)
-
         if attr_name == "onOffStatus":
             flag = _parse_bool(value)
-            if self._last_dac_words is not None:
-                self._patch_dac_word(3, 0, 1, 1 if flag else 0)
             return build_epp_frame(
                 EPP_FRAME_TYPE_CTRL, b"\x5d\x01", _U16_STRUCT.pack(1 if flag else 0)
             )
+        return None
 
-        spec = _KFR35G_WRITABLE_FIELDS.get(attr_name)
-        if spec is None or spec.dac_word_1b is None or self._last_dac_words is None:
+    def encode_group_command(
+        self,
+        attributes: Mapping[str, Any],
+        status_data: bytes | None,
+    ) -> bytes | None:
+        if not isinstance(attributes, Mapping) or not attributes:
             return None
+        if status_data is None or len(status_data) < self._DAC_SLICE_OFFSET + self._DAC_SLICE_LEN:
+            return None
+        for attr_name in attributes:
+            if attr_name not in _KFR35G_WRITABLE_FIELDS:
+                return None
 
+        dac_words = bytearray(
+            status_data[self._DAC_SLICE_OFFSET : self._DAC_SLICE_OFFSET + self._DAC_SLICE_LEN]
+        )
+        for attr_name, value in attributes.items():
+            spec = _KFR35G_WRITABLE_FIELDS[attr_name]
+            epp_val = self._encode_field_value(spec, value)
+            offset = (spec.dac_word_1b - 1) * 2
+            word_val = _U16_STRUCT.unpack_from(dac_words, offset)[0]
+            mask = ((1 << spec.length) - 1) << spec.start_bit
+            new_word = (word_val & ~mask) | ((epp_val << spec.start_bit) & mask)
+            _U16_STRUCT.pack_into(dac_words, offset, new_word)
+
+        return build_epp_frame(EPP_FRAME_TYPE_CTRL, self._GROUP_CMD, bytes(dac_words))
+
+    def group_write_matches(
+        self,
+        attributes: Mapping[str, Any],
+        expected_frame: bytes,
+        status_data: bytes | None,
+    ) -> bool:
+        if not isinstance(attributes, Mapping) or not attributes:
+            return False
+        if status_data is None or len(status_data) < self._DAC_SLICE_OFFSET + self._DAC_SLICE_LEN:
+            return False
+        parts = epp_frame_parts(expected_frame)
+        if parts is None or parts[1] != self._GROUP_CMD or len(parts[2]) != self._DAC_SLICE_LEN:
+            return False
+        actual = self.decode_status(status_data)
+        expected = self.decode_status(
+            b"\x00" * self._DAC_SLICE_OFFSET + parts[2] + b"\x00" * 8
+        )
+        if actual is None or expected is None:
+            return False
+        return all(
+            key in expected and actual.get(key) == expected.get(key)
+            for key in attributes
+        )
+
+    @staticmethod
+    def _encode_field_value(spec: _AcFieldSpec, value: Any) -> int:
         if spec.kind == "bool":
             epp_val = 1 if _parse_bool(value) else 0
         elif spec.kind == "enum":
             num_f = float(value)
             if not math.isfinite(num_f) or not num_f.is_integer():
-                raise HaierLocalProtocolError(f"unsupported {attr_name}: {value!r}")
+                raise HaierLocalProtocolError(f"unsupported {spec.name}: {value!r}")
             std_val = int(num_f)
             if spec.std_to_epp is not None:
                 if std_val not in spec.std_to_epp:
-                    raise HaierLocalProtocolError(f"unsupported {attr_name}: {value!r}")
+                    raise HaierLocalProtocolError(f"unsupported {spec.name}: {value!r}")
                 epp_val = spec.std_to_epp[std_val]
             else:
                 epp_val = std_val
         elif spec.kind == "linear":
             num_f = float(value)
             if not math.isfinite(num_f):
-                raise HaierLocalProtocolError(f"unsupported {attr_name}: {value!r}")
+                raise HaierLocalProtocolError(f"unsupported {spec.name}: {value!r}")
             epp_val = int(round((num_f - spec.offset) / spec.scale))
         else:
-            return None
+            raise HaierLocalProtocolError(f"unsupported {spec.name}: {value!r}")
 
         max_val = (1 << spec.length) - 1
         if not (0 <= epp_val <= max_val):
-            raise HaierLocalProtocolError(f"{attr_name} out of range: {value!r}")
-
-        self._patch_dac_word(spec.dac_word_1b, spec.start_bit, spec.length, epp_val)
-        return build_epp_frame(EPP_FRAME_TYPE_CTRL, b"\x60\x01", bytes(self._last_dac_words))
-
-    def _patch_dac_word(self, dac_word_1b: int, start_bit: int, length: int, epp_val: int) -> None:
-        assert self._last_dac_words is not None
-        offset = (dac_word_1b - 1) * 2
-        word_val = _U16_STRUCT.unpack_from(self._last_dac_words, offset)[0]
-        mask = ((1 << length) - 1) << start_bit
-        new_word = (word_val & ~mask) | ((epp_val << start_bit) & mask)
-        _U16_STRUCT.pack_into(self._last_dac_words, offset, new_word)
-
+            raise HaierLocalProtocolError(f"{spec.name} out of range: {value!r}")
+        return epp_val
 
 
 LOCAL_CODECS: list[LocalDeviceCodec] = [
