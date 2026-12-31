@@ -81,10 +81,16 @@ def _migrate_v2_to_v3(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _migrate_v3_to_v4(data: dict[str, Any]) -> dict[str, Any]:
+    """迁移版本 3 到版本 4：数据结构未变，提升版本号以兼容已有 v4 条目。"""
+    return data
+
+
 CONFIG_ENTRY_MIGRATOR = ConfigEntryMigrator(
     target_version=CONFIG_ENTRY_VERSION,
     migrations={
         1: _migrate_v1_to_v2,
         2: _migrate_v2_to_v3,
+        3: _migrate_v3_to_v4,
     },
 )
