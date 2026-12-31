@@ -12,6 +12,8 @@ from .protocol import (
     EPP_CMD_GET_ALL,
     EPP_FRAME_TYPE_CTRL,
     EPP_FRAME_TYPE_REFUSED,
+    EPP_FRAME_TYPE_REPORT,
+    EPP_FRAME_TYPE_RESP,
     EPP_RPT_ALARM,
     EPP_RPT_STATUS,
     HaierLocalProtocolError,
@@ -191,6 +193,66 @@ class Lhpa200LocalCodec(LocalDeviceCodec):
         if attr_name == "getAllProperty":
             return build_epp_frame(EPP_FRAME_TYPE_CTRL, EPP_CMD_GET_ALL)
 
+        return None
+
+
+class Casarte645LocalCodec(LocalDeviceCodec):
+    """Read-only 6D01 status for the Casarte BCD-645WGCTDM7Y9U1 refrigerator."""
+
+    __slots__ = ()
+    name = "casarte645"
+
+    def matches(
+        self,
+        product_name: str | None,
+        product_code: str | None = None,
+        device_type: str | None = None,
+        wifi_type: str | None = None,
+    ) -> bool:
+        return (product_name or "").strip().upper() == "BCD-645WGCTDM7Y9U1"
+
+    def decode_epp(self, frame_type: int, cmd: bytes, data: bytes) -> dict[str, Any] | None:
+        if frame_type not in (EPP_FRAME_TYPE_REPORT, EPP_FRAME_TYPE_RESP):
+            return None
+        if cmd != EPP_RPT_STATUS or len(data) != 54:
+            return None
+
+        # Match the cloud attribute types, including the numeric human-sensing enum.
+        attrs = {
+            "refrigeratorDoorStatus": "true" if data[15] & 0x01 else "false",
+            "freezerDoorStatus": "true" if data[15] & 0x02 else "false",
+            "vtRoomDoorStatus": "true" if data[15] & 0x04 else "false",
+            "refrigerator2DoorStatus": "true" if data[17] & 0x02 else "false",
+            "quickFreezingMode": "true" if data[13] & 0x08 else "false",
+            "intelligenceMode": "true" if data[13] & 0x02 else "false",
+            "humanSensingStatus": "true" if data[15] & 0x40 else "false",
+            "humanSensingResult": "1" if data[14] & 0x80 else "0",
+            "travelMode": "true" if data[18] & 0x10 else "false",
+            "refSterilizationModuleStatus": "true" if data[20] & 0x02 else "false",
+            "daypartingElectricityStatus": "true" if data[24] & 0x40 else "false",
+        }
+
+        # Display temperatures use a +38 offset. Target levels are LIST keys:
+        # the device model maps them to temperatures and named modes in HA.
+        for index, key in enumerate(("refrigeratorTemperatureC", "freezerTemperatureC", "vtRoomTemperature")):
+            if data[index] <= 88:
+                attrs[key] = str(data[index] - 38)
+        if 2 <= data[6] <= 10:
+            attrs["refrigeratorTargetTempLevel"] = str(data[6])
+        if 6 <= data[7] <= 16:
+            attrs["freezerTargetTempLevel"] = str(data[7])
+        if 11 <= data[8] <= 36:
+            attrs["vtRoomTargetTempLevel"] = str(data[8])
+        if data[9] in (31, 33, 35, 37):
+            attrs["vtRoom2TargetTempLevel"] = str(data[9])
+        return attrs
+
+    def decode_status(self, blob: bytes) -> dict[str, Any] | None:
+        parts = epp_frame_parts(blob)
+        return self.decode_epp(*parts) if parts is not None else None
+
+    def encode_command(self, attr_name: str, value: Any) -> bytes | None:
+        # The session already queries status. Leave all writes to the cloud.
         return None
 
 
@@ -478,6 +540,7 @@ class Compact12AcLocalCodec(LocalDeviceCodec):
 
 LOCAL_CODECS: list[LocalDeviceCodec] = [
     Lhpa200LocalCodec(),
+    Casarte645LocalCodec(),
     Compact12AcLocalCodec(),
 ]
 

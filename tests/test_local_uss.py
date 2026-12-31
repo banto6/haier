@@ -1207,3 +1207,71 @@ async def test_resource_efficiency_slots_cipher_fast_discovery_and_keepalive_hb(
     finally:
         await sess2.stop()
         await _close_server(server, state)
+
+
+@pytest.mark.parametrize("frame_type", [protocol.EPP_FRAME_TYPE_REPORT, protocol.EPP_FRAME_TYPE_RESP])
+def test_casarte_645_status_and_cloud_writes(frame_type: int) -> None:
+    codec = codec_mod.find_local_codec(" bcd-645wgctdm7y9u1 ")
+    assert isinstance(codec, codec_mod.Casarte645LocalCodec)
+    assert not codec.group_write
+    assert codec_mod.find_local_codec("BCD-645WGCTDM7Y9U1-A") is None
+    assert codec_mod.find_local_codec(None, device_type="0121") is None
+
+    # Synthetic payload with different values in each compartment.
+    data = bytearray(54)
+    data[:3] = bytes([41, 17, 39])
+    data[6:10] = bytes([4, 9, 32, 37])
+    data[13:16] = bytes([0x08, 0x80, 0x45])
+    data[18], data[20], data[24] = 0x10, 0x02, 0x40
+    assert codec.decode_status(_status_blob(frame_type, bytes(data))) == {
+        "refrigeratorTemperatureC": "3",
+        "freezerTemperatureC": "-21",
+        "vtRoomTemperature": "1",
+        "refrigeratorTargetTempLevel": "4",
+        "freezerTargetTempLevel": "9",
+        "vtRoomTargetTempLevel": "32",
+        "vtRoom2TargetTempLevel": "37",
+        "refrigeratorDoorStatus": "true",
+        "refrigerator2DoorStatus": "false",
+        "freezerDoorStatus": "false",
+        "vtRoomDoorStatus": "true",
+        "quickFreezingMode": "true",
+        "intelligenceMode": "false",
+        "humanSensingStatus": "true",
+        "humanSensingResult": "1",
+        "travelMode": "true",
+        "refSterilizationModuleStatus": "true",
+        "daypartingElectricityStatus": "true",
+    }
+    assert codec.encode_command("quickFreezingMode", "true") is None
+    assert codec.encode_command("vtRoomTargetTempLevel", "13") is None
+
+
+@pytest.mark.parametrize(
+    "index, mask, door",
+    [(15, 1, "refrigerator"), (15, 2, "freezer"), (15, 4, "vtRoom"), (17, 2, "refrigerator2")],
+)
+def test_casarte_645_independent_doors(index: int, mask: int, door: str) -> None:
+    data = bytearray(54)
+    data[index] = mask
+    status = codec_mod.Casarte645LocalCodec().decode_status(_status_blob(words=bytes(data)))
+    assert [k for k, v in status.items() if k.endswith("DoorStatus") and v == "true"] == [door + "DoorStatus"]
+
+
+def test_casarte_645_rejects_unrecognized_frames_and_out_of_range_values() -> None:
+    codec = codec_mod.Casarte645LocalCodec()
+    data = bytearray(54)
+    data[:3] = bytes([0, 88, 89])
+    data[6:10] = bytes([1, 17, 37, 32])
+    status = codec.decode_status(_status_blob(words=bytes(data)))
+    assert status["refrigeratorTemperatureC"] == "-38"
+    assert status["freezerTemperatureC"] == "50"
+    assert "vtRoomTemperature" not in status
+    assert not any(k.endswith("TargetTempLevel") for k in status)
+    assert codec.decode_status(_status_blob(words=bytes(53))) is None
+    assert codec.decode_status(_status_blob(words=bytes(55))) is None
+    assert codec.decode_status(_status_blob(0x03, bytes(data))) is None
+    assert codec.decode_epp(0x06, protocol.EPP_RPT_ALARM, bytes(data)) is None
+    broken = bytearray(_status_blob(words=bytes(data)))
+    broken[-1] ^= 1
+    assert codec.decode_status(bytes(broken)) is None

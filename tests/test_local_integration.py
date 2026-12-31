@@ -147,8 +147,8 @@ def _make_device(
     )
 
 
-async def _start_mock_uss_server(*, refuse_cmd: bytes | None = None):
-    words = bytearray(_SAMPLE_WORDS)
+async def _start_mock_uss_server(*, refuse_cmd: bytes | None = None, status: bytes = _SAMPLE_WORDS):
+    words = bytearray(status)
     state: dict[str, Any] = {
         "connections": 0,
         "commands": [],
@@ -823,4 +823,48 @@ async def test_resource_efficiency_delta_suppression_entity_footprint_and_noop_c
         await gw.async_stop()
         assert gw._sessions == {} and gw._sessions_by_raw_id == {} and gw._key_cache == {}
     finally:
+        await hass.async_stop()
+
+
+@pytest.mark.asyncio
+async def test_casarte_645_local_levels_and_write_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import custom_components.haier.core.local.gateway as gw_mod
+
+    hass = await _make_hass(tmp_path)
+    data = bytearray(54)
+    data[6:10] = bytes([7, 10, 21, 33])
+    server, port, state = await _start_mock_uss_server(status=bytes(data))
+    device = _make_device(product_name="BCD-645WGCTDM7Y9U1", product_code="")
+    gw = HaierLocalGateway(hass, lambda: "test")
+
+    async def discover(**kwargs: Any) -> dict[str, UDiscoveryInfo]:
+        return {device.id.upper(): UDiscoveryInfo(device_id=device.id, host="127.0.0.1", port=port)}
+
+    async def fetch_key(token: str, did: str) -> tuple[str, int]:
+        return _TEST_KEY, 5132
+
+    monkeypatch.setattr(gw_mod, "async_udiscovery_discover", discover)
+    monkeypatch.setattr(gw_mod, "fetch_china_local_key", fetch_key)
+    hass.data[DOMAIN] = {"local_gateway": gw, "gateway_connected": True}
+    attr = HaierAttribute(
+        "refrigeratorTargetTempLevel", "冷藏室", Platform.SENSOR,
+        ext={"value_comparison_table": {"7": "6"}},
+    )
+    sensor = HaierSensor(device, attr)
+    sensor.hass = hass
+    try:
+        await sensor.async_added_to_hass()
+        await gw.async_start([device])
+        await gw._sessions[device.id.upper()].session.wait_ready(timeout=2)
+        await hass.async_block_till_done()
+        assert sensor.available and sensor.native_value == "6"
+        assert len(gw.get_live_attributes(device.id)) == 18
+        # Even fields shared with group-write codecs must stay on the cloud path.
+        writes = {"quickFreezingMode": "true", "humanSensingStatus": "false"}
+        assert await gw.async_send_command_partial(device.id, writes) == writes
+        assert state["commands"] == []
+    finally:
+        await gw.async_stop()
+        server.close()
+        await server.wait_closed()
         await hass.async_stop()
