@@ -58,28 +58,22 @@ def retry_on_exception(exceptions, max_tries=3):
     def decorator(func):
         @wraps(func)
         async def wrapper(*args, **kwargs):
-            last_exception = None
             attempt = 0
 
             while True:
                 try:
                     return await func(*args, **kwargs)
                 except exceptions as err:
-                    if attempt < max_tries:
-                        _LOGGER.warning(
-                            "捕获到异常 %s。进行第 %s 次重试...",
-                            type(err).__name__, attempt + 1
-                        )
-
-                    else:
-                        last_exception = err
-                        break
-                finally:
                     attempt += 1
-
-            _LOGGER.error("达到最大重试次数 (%s): %s", max_tries, last_exception)
-
-            raise last_exception
+                    if attempt > max_tries:
+                        _LOGGER.error("达到最大重试次数 (%s): %r", max_tries, err)
+                        raise
+                    delay = min(2 ** attempt - 1, 10)   # 1s / 3s / 7s
+                    _LOGGER.warning(
+                        "捕获到异常 %s: %r，%ss 后进行第 %s 次重试...",
+                        type(err).__name__, err, delay, attempt
+                    )
+                    await asyncio.sleep(delay)
 
         return wrapper
 
