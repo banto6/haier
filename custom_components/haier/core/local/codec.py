@@ -516,8 +516,9 @@ GAS_HEATER_NUMS: dict[str, tuple[int, int, int, float, float, int]] = {
     "tankCurrentFlux": (8, 0, 16, 1, 0, 0),
     "totalWorkTime": (39, 0, 32, 1, 0, 0),
     "totalUseGasL": (41, 0, 32, 1, 0, 0),
-    # Cloud digital model reports total water in m³ while EPP raw is litres.
-    "totalWaterL": (43, 0, 32, 0.001, 0, 3),
+    # Keep the raw litre count: the cloud value is also the raw integer, and
+    # the sensor entity handles unit conversion to the display unit.
+    "totalWaterL": (43, 0, 32, 1, 0, 0),
     "dateYY": (45, 0, 8, 1, 2000, 0),
     "dateMM": (46, 8, 8, 1, 0, 0),
     "dateDD": (46, 0, 8, 1, 0, 0),
