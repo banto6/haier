@@ -5,6 +5,8 @@ from __future__ import annotations
 from .codec import (
     LOCAL_CODECS,
     MODE_NAME_TO_EPP,
+    FridgeLocalCodec,
+    GasWaterHeaterLocalCodec,
     Lhpa200LocalCodec,
     Compact12AcLocalCodec,
     LocalDeviceCodec,
@@ -111,6 +113,8 @@ __all__ = [
     "IncompleteUssFrameError",
     "Lhpa200LocalCodec",
     "Compact12AcLocalCodec",
+    "GasWaterHeaterLocalCodec",
+    "FridgeLocalCodec",
     "LocalDeviceCodec",
     "LocalKeyAuthError",
     "LocalKeyRotatedError",
