@@ -4,6 +4,7 @@ import logging
 import time
 from datetime import timedelta
 
+import aiohttp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant
@@ -58,6 +59,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         hass.data[DOMAIN]['cancel_token_updater'] = await token_updater(hass, entry)
     except HaierClientException as err:
         raise ConfigEntryNotReady('Haier authentication failed') from err
+    except (aiohttp.ClientError, TimeoutError) as err:
+        raise ConfigEntryNotReady(f'Haier API unreachable: {err}') from err
 
     account_cfg = AccountConfig(hass, entry)
     preferences_cfg = PreferencesConfig(hass, entry)
@@ -66,7 +69,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     # 是否忽略设备离线状态，供实体在收到离线事件时判断是否保留最后状态
     hass.data[DOMAIN]['ignore_device_offline'] = preferences_cfg.ignore_device_offline
 
-    devices = await client.get_devices()
+    try:
+        devices = await client.get_devices()
+    except (aiohttp.ClientError, TimeoutError) as err:
+        raise ConfigEntryNotReady(f'Haier API unreachable: {err}') from err
     _LOGGER.info('共获取到{}个设备'.format(len(devices)))
     hass.data[DOMAIN]['devices'] = devices
 
