@@ -53,6 +53,11 @@ class LocalDeviceCodec(ABC):
     name: str = ""
     # True for codecs whose writes are packed as a read-modify-write group frame.
     group_write: bool = False
+    verify_single_write: bool = False
+
+    def single_write_matches(self, name: str, frame: bytes, data: bytes) -> bool:
+        """Check a fresh status when the codec opts into single-write verification."""
+        return False
 
     @abstractmethod
     def matches(
@@ -197,10 +202,24 @@ class Lhpa200LocalCodec(LocalDeviceCodec):
 
 
 class Casarte645LocalCodec(LocalDeviceCodec):
-    """Read-only 6D01 status for the Casarte BCD-645WGCTDM7Y9U1 refrigerator."""
+    """6D01 status and single-setting 5Dxx writes for the Casarte BCD-645WGCTDM7Y9U1 refrigerator."""
 
     __slots__ = ()
     name = "casarte645"
+    verify_single_write = True
+    # Values here are model LIST keys, not degrees Celsius.
+    _LEVELS = {
+        "refrigeratorTargetTempLevel": (0x02, range(2, 11)),
+        "freezerTargetTempLevel": (0x03, range(6, 17)),
+        "vtRoomTargetTempLevel": (0x04, range(11, 37)),
+        "vtRoom2TargetTempLevel": (0x05, (31, 33, 35, 37)),
+    }
+    _FLAGS = {
+        "intelligenceMode": 0x20,
+        "quickFreezingMode": 0x21,
+        "humanSensingStatus": 0x2B,
+        "travelMode": 0x18,
+    }
 
     def matches(
         self,
@@ -251,9 +270,23 @@ class Casarte645LocalCodec(LocalDeviceCodec):
         parts = epp_frame_parts(blob)
         return self.decode_epp(*parts) if parts is not None else None
 
+    def single_write_matches(self, name: str, frame: bytes, data: bytes) -> bool:
+        attrs = self.decode_epp(EPP_FRAME_TYPE_RESP, EPP_RPT_STATUS, data)
+        return bool(attrs and name in attrs and self.encode_command(name, attrs[name]) == frame)
+
     def encode_command(self, attr_name: str, value: Any) -> bytes | None:
-        # The session already queries status. Leave all writes to the cloud.
-        return None
+        if attr_name in self._LEVELS:
+            command, levels = self._LEVELS[attr_name]
+            if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 2:
+                value = int(value)
+            if type(value) is not int or value not in levels:
+                raise HaierLocalProtocolError(f"invalid {attr_name} level")
+        elif attr_name in self._FLAGS:
+            command = self._FLAGS[attr_name]
+            value = int(_parse_bool(value))
+        else:
+            return None
+        return build_epp_frame(EPP_FRAME_TYPE_CTRL, bytes((0x5D, command)), _U16_STRUCT.pack(value))
 
 
 class Compact12AcLocalCodec(LocalDeviceCodec):

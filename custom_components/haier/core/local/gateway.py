@@ -484,6 +484,19 @@ class HaierLocalGateway:
             return _EMPTY_ATTR_KEYS
         return entry.session.live_attribute_keys
 
+    @staticmethod
+    async def _confirm_single_write(entry: _LocalSessionEntry, name: str, frame: bytes) -> bool:
+        """Compare a fresh status with the encoded request, independent of HA value types."""
+        for attempt in range(3):
+            if attempt:
+                await asyncio.sleep(0.2)
+            data = await entry.session.async_read_status_data()
+            if data is None:
+                return False
+            if entry.codec.single_write_matches(name, frame, data):
+                return True
+        return False
+
     async def _confirm_group_write(
         self,
         entry: _LocalSessionEntry,
@@ -575,9 +588,13 @@ class HaierLocalGateway:
                     return dict(attributes)
                 encoded.append((attr_name, value, frame))
 
-            for idx, (_attr_name, _value, frame) in enumerate(encoded):
+            for idx, (attr_name, _value, frame) in enumerate(encoded):
                 try:
                     await entry.session.send_epp(frame)
+                    if getattr(entry.codec, "verify_single_write", False):
+                        if not await self._confirm_single_write(entry, attr_name, frame):
+                            _LOGGER.warning("Local status did not confirm %s on %s", attr_name, device_id)
+                            return {k: v for k, v, _ in encoded[idx:]}
                 except (TimeoutError, HaierLocalProtocolError, OSError) as err:
                     _LOGGER.warning(
                         "Local uSS command failed for %s (%s); falling back to cloud",

@@ -1210,7 +1210,7 @@ async def test_resource_efficiency_slots_cipher_fast_discovery_and_keepalive_hb(
 
 
 @pytest.mark.parametrize("frame_type", [protocol.EPP_FRAME_TYPE_REPORT, protocol.EPP_FRAME_TYPE_RESP])
-def test_casarte_645_status_and_cloud_writes(frame_type: int) -> None:
+def test_casarte_645_status_and_unsupported_writes(frame_type: int) -> None:
     codec = codec_mod.find_local_codec(" bcd-645wgctdm7y9u1 ")
     assert isinstance(codec, codec_mod.Casarte645LocalCodec)
     assert not codec.group_write
@@ -1243,8 +1243,8 @@ def test_casarte_645_status_and_cloud_writes(frame_type: int) -> None:
         "refSterilizationModuleStatus": "true",
         "daypartingElectricityStatus": "true",
     }
-    assert codec.encode_command("quickFreezingMode", "true") is None
-    assert codec.encode_command("vtRoomTargetTempLevel", "13") is None
+    assert codec.encode_command("daypartingElectricityStatus", "true") is None
+    assert codec.encode_command("refSterilizationForcedOn", "true") is None
 
 
 @pytest.mark.parametrize(
