@@ -859,12 +859,71 @@ async def test_casarte_645_local_levels_and_write_fallback(tmp_path: Path, monke
         await hass.async_block_till_done()
         assert sensor.available and sensor.native_value == "6"
         assert len(gw.get_live_attributes(device.id)) == 18
-        # Even fields shared with group-write codecs must stay on the cloud path.
-        writes = {"quickFreezingMode": "true", "humanSensingStatus": "false"}
+        # A mixed batch with an unsupported field must not partially execute.
+        writes = {"quickFreezingMode": "true", "daypartingElectricityStatus": "false"}
         assert await gw.async_send_command_partial(device.id, writes) == writes
         assert state["commands"] == []
     finally:
         await gw.async_stop()
         server.close()
         await server.wait_closed()
+        await hass.async_stop()
+
+
+@pytest.mark.asyncio
+async def test_casarte_lan_select_and_readback(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock
+
+    from custom_components.haier.core.local.codec import Casarte645LocalCodec
+    from custom_components.haier.core.local.gateway import _LocalSessionEntry
+    from custom_components.haier.select import CasarteTemperatureSelect, async_setup_entry
+
+    hass = await _make_hass(tmp_path)
+    device = _make_device(product_name="BCD-645WGCTDM7Y9U1", product_code="")
+    for key, table in (
+        ("refrigeratorTargetTempLevel", {"5": "4", "6": "5"}),
+        ("freezerTargetTempLevel", {"11": "-19", "12": "-18"}),
+    ):
+        device.attributes.append(HaierAttribute(
+            key, key, Platform.SENSOR, ext={"value_comparison_table": table}
+        ))
+    gw = HaierLocalGateway(hass, lambda: "test")
+    session = SimpleNamespace(connected=True, send_epp=AsyncMock(), async_read_status_data=AsyncMock())
+
+    entry = _LocalSessionEntry(device.id, Casarte645LocalCodec(), session)
+    gw._sessions_by_raw_id[device.id] = entry
+    hass.data[DOMAIN] = {"devices": [device], "local_gateway": gw}
+    entities = []
+    try:
+        await async_setup_entry(hass, _make_entry(), entities.extend)
+        assert not entities
+        config = _make_entry(local_control={"enabled": True})
+        await async_setup_entry(hass, config, entities.extend)
+        assert len(entities) == 2
+        assert entities[1].options == ["-19", "-18"]
+        entity = entities[0]
+        assert isinstance(entity, CasarteTemperatureSelect)
+        entity.hass = hass
+        await entity.async_added_to_hass()
+        fire_event(hass, EVENT_DEVICE_DATA_CHANGED, {
+            "source": "local", "deviceId": device.id, "attributes": {"refrigeratorTargetTempLevel": "5"}
+        })
+        await hass.async_block_till_done()
+        assert entity.available and entity.current_option == "4"
+        status = bytearray(54)
+        status[6] = 6
+        session.async_read_status_data.return_value = bytes(status)
+        await entity.async_select_option("5")
+        session.send_epp.assert_awaited_once_with(build_epp_frame(1, b"\x5d\x02", b"\x00\x06"))
+        session.async_read_status_data.assert_awaited_once()
+        # An ACK alone is not sufficient if the appliance keeps its previous setting.
+        with pytest.raises(HomeAssistantError):
+            await entity.async_select_option("4")
+        assert session.async_read_status_data.await_count == 4
+        session.connected = False
+        assert not entity.available
+        with pytest.raises(HomeAssistantError):
+            await entity.async_select_option("5")
+        assert session.send_epp.await_count == 2
+    finally:
         await hass.async_stop()
