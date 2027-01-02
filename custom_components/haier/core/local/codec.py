@@ -196,6 +196,48 @@ class Lhpa200LocalCodec(LocalDeviceCodec):
         return None
 
 
+class Bcd345LocalCodec(LocalDeviceCodec):
+    """Read-only temperatures and target levels for the Haier BCD-345WLLFDD9CW1U1."""
+
+    __slots__ = ()
+    name = "bcd345"
+
+    def matches(
+        self,
+        product_name: str | None,
+        product_code: str | None = None,
+        device_type: str | None = None,
+        wifi_type: str | None = None,
+    ) -> bool:
+        return (product_name or "").strip().upper() == "BCD-345WLLFDD9CW1U1"
+
+    def decode_epp(self, frame_type: int, cmd: bytes, data: bytes) -> dict[str, Any] | None:
+        if frame_type not in (EPP_FRAME_TYPE_REPORT, EPP_FRAME_TYPE_RESP):
+            return None
+        if cmd != EPP_RPT_STATUS or len(data) != 54:
+            return None
+
+        # Display temperatures use a +38 offset. Keep target levels as LIST
+        # keys so the device's own value table maps them to temperatures once.
+        attrs = {}
+        if data[0] <= 88:
+            attrs["refrigeratorTemperatureC"] = str(data[0] - 38)
+        if data[1] <= 88:
+            attrs["freezerTemperatureC"] = str(data[1] - 38)
+        if 2 <= data[6] <= 10:
+            attrs["refrigeratorTargetTempLevel"] = str(data[6])
+        if 6 <= data[7] <= 16:
+            attrs["freezerTargetTempLevel"] = str(data[7])
+        return attrs or None
+
+    def decode_status(self, blob: bytes) -> dict[str, Any] | None:
+        parts = epp_frame_parts(blob)
+        return self.decode_epp(*parts) if parts is not None else None
+
+    def encode_command(self, attr_name: str, value: Any) -> bytes | None:
+        return None
+
+
 class Casarte645LocalCodec(LocalDeviceCodec):
     """Read-only 6D01 status for the Casarte BCD-645WGCTDM7Y9U1 refrigerator."""
 
@@ -811,6 +853,7 @@ class Kfr35gLaa81u1LocalCodec(LocalDeviceCodec):
 
 LOCAL_CODECS: list[LocalDeviceCodec] = [
     Lhpa200LocalCodec(),
+    Bcd345LocalCodec(),
     Casarte645LocalCodec(),
     Compact12AcLocalCodec(),
     Kfr35gLaa81u1LocalCodec(),

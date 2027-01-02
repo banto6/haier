@@ -5,6 +5,7 @@ from __future__ import annotations
 from .codec import (
     LOCAL_CODECS,
     MODE_NAME_TO_EPP,
+    Bcd345LocalCodec,
     Casarte645LocalCodec,
     Lhpa200LocalCodec,
     Compact12AcLocalCodec,
@@ -111,6 +112,7 @@ __all__ = [
     "HaierLocalProtocolError",
     "HaierUssSession",
     "IncompleteUssFrameError",
+    "Bcd345LocalCodec",
     "Casarte645LocalCodec",
     "Lhpa200LocalCodec",
     "Compact12AcLocalCodec",

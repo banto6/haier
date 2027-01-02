@@ -827,14 +827,20 @@ async def test_resource_efficiency_delta_suppression_entity_footprint_and_noop_c
 
 
 @pytest.mark.asyncio
-async def test_casarte_645_local_levels_and_write_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "model, expected_count",
+    [("BCD-645WGCTDM7Y9U1", 18), ("BCD-345WLLFDD9CW1U1", 4)],
+)
+async def test_fridge_local_levels_and_write_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str, expected_count: int
+) -> None:
     import custom_components.haier.core.local.gateway as gw_mod
 
     hass = await _make_hass(tmp_path)
     data = bytearray(54)
     data[6:10] = bytes([7, 10, 21, 33])
     server, port, state = await _start_mock_uss_server(status=bytes(data))
-    device = _make_device(product_name="BCD-645WGCTDM7Y9U1", product_code="")
+    device = _make_device(product_name=model, product_code="")
     gw = HaierLocalGateway(hass, lambda: "test")
 
     async def discover(**kwargs: Any) -> dict[str, UDiscoveryInfo]:
@@ -858,7 +864,7 @@ async def test_casarte_645_local_levels_and_write_fallback(tmp_path: Path, monke
         await gw._sessions[device.id.upper()].session.wait_ready(timeout=2)
         await hass.async_block_till_done()
         assert sensor.available and sensor.native_value == "6"
-        assert len(gw.get_live_attributes(device.id)) == 18
+        assert len(gw.get_live_attributes(device.id)) == expected_count
         # Even fields shared with group-write codecs must stay on the cloud path.
         writes = {"quickFreezingMode": "true", "humanSensingStatus": "false"}
         assert await gw.async_send_command_partial(device.id, writes) == writes
