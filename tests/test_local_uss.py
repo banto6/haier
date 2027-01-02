@@ -1210,6 +1210,64 @@ async def test_resource_efficiency_slots_cipher_fast_discovery_and_keepalive_hb(
 
 
 @pytest.mark.parametrize("frame_type", [protocol.EPP_FRAME_TYPE_REPORT, protocol.EPP_FRAME_TYPE_RESP])
+def test_bcd_345_only_reports_two_temperatures_and_raw_levels(frame_type: int) -> None:
+    codec = codec_mod.find_local_codec(" bcd-345wllfdd9cw1u1 ")
+    assert isinstance(codec, codec_mod.Bcd345LocalCodec)
+    # Synthetic: make the display values differ from the selected settings.
+    # Other zones and flags must not be inferred from the similar 645 layout.
+    data = bytearray(54)
+    data[:3] = bytes([38, 16, 43])
+    data[6:10] = bytes([8, 9, 21, 35])
+    data[13], data[15] = 0x0A, 0x07
+    assert codec.decode_status(_status_blob(frame_type, bytes(data))) == {
+        "refrigeratorTemperatureC": "0",
+        "freezerTemperatureC": "-22",
+        "refrigeratorTargetTempLevel": "8",
+        "freezerTargetTempLevel": "9",
+    }
+    assert not codec.group_write
+    assert codec.encode_command("refrigeratorTargetTempLevel", "4") is None
+    assert codec.encode_command("quickFreezingMode", "true") is None
+
+
+def test_bcd_345_requires_exact_model_and_valid_status() -> None:
+    model = "BCD-345WLLFDD9CW1U1"
+    for other in (None, "", model + "-A", model[:-1]):
+        assert codec_mod.find_local_codec(other, product_code="B00UUC000") is None
+    codec = codec_mod.find_local_codec(model)
+    assert codec is not None
+    for size in (53, 55):
+        assert codec.decode_status(_status_blob(words=bytes(size))) is None
+    assert codec.decode_status(_status_blob(protocol.EPP_FRAME_TYPE_REFUSED, bytes(54))) is None
+    assert codec.decode_epp(protocol.EPP_FRAME_TYPE_RESP, protocol.EPP_RPT_ALARM, bytes(54)) is None
+    broken = bytearray(_status_blob(words=bytes(54)))
+    broken[-1] ^= 1
+    assert codec.decode_status(bytes(broken)) is None
+
+
+def test_bcd_345_field_bounds_are_independent() -> None:
+    codec = codec_mod.Bcd345LocalCodec()
+    data = bytearray(54)
+    data[:2] = bytes([0, 88])
+    data[6:8] = bytes([2, 16])
+    assert codec.decode_status(_status_blob(words=bytes(data))) == {
+        "refrigeratorTemperatureC": "-38",
+        "freezerTemperatureC": "50",
+        "refrigeratorTargetTempLevel": "2",
+        "freezerTargetTempLevel": "16",
+    }
+    data[:2] = bytes([89, 90])
+    data[6:8] = bytes([10, 6])
+    assert codec.decode_status(_status_blob(words=bytes(data))) == {
+        "refrigeratorTargetTempLevel": "10",
+        "freezerTargetTempLevel": "6",
+    }
+    for levels in ((1, 17), (11, 5)):
+        data[6:8] = bytes(levels)
+        assert codec.decode_status(_status_blob(words=bytes(data))) is None
+
+
+@pytest.mark.parametrize("frame_type", [protocol.EPP_FRAME_TYPE_REPORT, protocol.EPP_FRAME_TYPE_RESP])
 def test_casarte_645_status_and_cloud_writes(frame_type: int) -> None:
     codec = codec_mod.find_local_codec(" bcd-645wgctdm7y9u1 ")
     assert isinstance(codec, codec_mod.Casarte645LocalCodec)
